@@ -462,3 +462,80 @@ class PasswordMarkdownV090Tests(unittest.TestCase):
                      '`password = "…"` blocks, `password = "..."` too']:
             with self.subTest(line=line):
                 self.assertEqual(scan_secrets(line), [])
+
+
+class PasswordLiteralV091Tests(unittest.TestCase):
+    """Unquoted literals with symbols must block (fail-closed).
+
+    Regression: any value containing one of ``([.$<{*`` used to pass, so
+    real unquoted .env/YAML passwords were waved through.
+    """
+
+    def kinds(self, text, source=""):
+        return [h.kind for h in scan_secrets(text, source=source)]
+
+    def test_unquoted_symbol_literals_blocked(self):
+        dirty = [
+            "password: My$ecret.123",
+            "password=abc*999",
+            "password = My$ecret.123",
+            "password = p@ssw0rd!",
+            "password: Hunter2",
+            "password = abc.def123",
+            "DB_PASSWORD=abc*999",
+        ]
+        for line in dirty:
+            with self.subTest(line=line):
+                self.assertEqual(self.kinds(line), ["password_assignment"])
+
+    def test_config_context_bare_word_blocked(self):
+        for source in [".env", "prod.env", ".env.local", "config.yaml",
+                       "app.yml", "settings.ini", "pyproject.toml",
+                       "app.properties"]:
+            with self.subTest(source=source):
+                self.assertEqual(
+                    self.kinds("password = mysecret", source=source),
+                    ["password_assignment"])
+        # YAML colon form and env-style lines are config context even
+        # without a filename (prompt/issue text).
+        self.assertEqual(self.kinds("password: mysecret"),
+                         ["password_assignment"])
+        self.assertEqual(self.kinds("PASSWORD=mysecret"),
+                         ["password_assignment"])
+        self.assertEqual(self.kinds("DB_PASSWORD=mysecret"),
+                         ["password_assignment"])
+        # A diff hunk touching a config file gets config rules via stdin.
+        diff = ("diff --git a/.env b/.env\n--- a/.env\n+++ b/.env\n"
+                "@@ -1 +1 @@\n+password = mysecret\n")
+        hits = scan_secrets(diff)
+        self.assertEqual([h.kind for h in hits], ["password_assignment"])
+        self.assertEqual(hits[0].source, ".env")
+
+    def test_references_and_expressions_still_pass(self):
+        clean = [
+            "password = None",
+            'password = ""',
+            "password: str",
+            "password: Optional[str]",
+            'password = form["password"]',
+            'password = os.environ["PW"]',
+            "password = get_password()",
+            "password = user_password",
+            "password = self.password",
+            "password = ${VAR}",
+            "password = $VAR",
+            "password = {{ vault_password }}",
+            "password = <placeholder>",
+        ]
+        for line in clean:
+            with self.subTest(line=line):
+                self.assertEqual(self.kinds(line), [])
+        # Interpolation still passes inside config files; references do
+        # not (config files have no variables to reference).
+        self.assertEqual(self.kinds("password = ${VAR}", source=".env"), [])
+        self.assertEqual(
+            self.kinds("password = user_password", source=".env"),
+            ["password_assignment"])
+        # Code-context bare identifier remains a variable reference.
+        self.assertEqual(self.kinds("password = mysecret", source="app.py"),
+                         [])

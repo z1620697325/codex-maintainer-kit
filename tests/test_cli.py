@@ -279,8 +279,11 @@ class DescribeAndDocsV082Tests(unittest.TestCase):
         self.assertNotIn("3.9", readme)
         self.assertNotIn("3.9", (root / "CONTRIBUTING.md").read_text())
         hooks = (root / ".pre-commit-hooks.yaml").read_text()
-        self.assertIn("rev: main", hooks)
-        self.assertNotIn("rev: v", hooks)
+        # The pre-commit example pins the current release tag, never a
+        # floating branch.
+        from codex_maintainer_kit import __version__
+        self.assertIn(f"rev: v{__version__}", hooks)
+        self.assertNotIn("rev: main", hooks)
 
 
 class ScanDirAndValidateV090Tests(unittest.TestCase):
