@@ -33,15 +33,91 @@ SECRET_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
     ("sendgrid_key", re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}\b")),
     ("private_key_block", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |PGP )?PRIVATE KEY-----")),
     ("bearer_token", re.compile(r"(?i)\bbearer\s+[A-Za-z0-9._~+/=-]{16,}")),
-    ("password_assignment", re.compile(r"(?i)\b(?:password|passwd|pwd)\s*[:=]\s*\S+")),
+    # password_assignment is handled separately below: a plain regex cannot
+    # tell a literal secret from `password = None`, `password: str` or
+    # `password = form["password"]`, and flagging those made the
+    # fail-closed scan unusable on ordinary code.
     ("generic_secret_assignment", re.compile(r"(?i)\b(?:api[_-]?key|secret|token)\s*[:=]\s*['\"][^'\"]{8,}['\"]")),
     ("jwt", re.compile(r"\beyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b")),
 ]
 
-# Inline allowlist: a line carrying `cmk:allow` is skipped, for test
-# fixtures and documented examples with fake values. Use sparingly —
-# every allowed line is a line the scanner will never check again.
+# Inline allowlist: a line carrying a `cmk:allow` *comment* is skipped, for
+# test fixtures and documented examples with fake values. Use sparingly —
+# every allowed line is a line the scanner will never check again. The
+# marker must be in comment form (`# cmk:allow`, `// cmk:allow`, …): the
+# bare string appearing in prose, docs or a string literal does not skip
+# the line, so merely *mentioning* the marker cannot disable the scan.
 ALLOW_MARKER = "cmk:allow"
+_ALLOW_RE = re.compile(r"(?:#|//|--|/\*|<!--|;|%)\s*cmk:allow\b")
+
+# --- password_assignment: literal values only --------------------------------
+# Matches quoted/unquoted literal assignments (Python, YAML and JSON
+# forms, annotated defaults included), but not
+# `password = None`, `password = ""`, `password: str` (annotation),
+# `password = form["password"]`, `password = os.environ["PW"]` or
+# `password = user_password` (variable reference).
+_PASSWORD_RE = re.compile(
+    r"""(?ix)
+    \b(?:password|passwd|pwd)\b["']?
+    \s*(?:
+        :\s*[\w\[\], |.]*?=\s*          # annotation with default: password: str = …
+      | (?P<op>[:=])\s*                  # plain assignment / YAML / JSON
+    )
+    (?P<value>"[^"]*"|'[^']*'|[^\s,;\)\]}]+)
+    """)
+_PASSWORD_NON_LITERALS = {
+    "none", "null", "nil", "undefined", "true", "false", "~", "[]", "{}",
+    "str", "bytes", "bytearray", "int", "float", "bool", "object", "any",
+    "optional", "secretstr", "redacted", "[redacted]", "***", "xxx",
+    "placeholder", "example", "your-password", "your_password",
+    "…", "...",
+}
+_TYPE_NAME_RE = re.compile(r"^(?:[A-Z][\w.]*|[\w.]+\[.*\])$")
+
+
+def _is_literal_password(op: str, value: str) -> bool:
+    """True when an assigned password value looks like a real literal."""
+    if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
+        inner = value[1:-1].strip()
+        return bool(inner) and inner.lower() not in _PASSWORD_NON_LITERALS \
+            and not inner.startswith(("${", "{{", "<"))
+    # Markdown prose wraps examples in backticks: `password = None`.
+    value = value.rstrip("`")
+    low = value.lower()
+    if low in _PASSWORD_NON_LITERALS:
+        return False
+    # References and expressions, not literals: form[...], os.environ…,
+    # get_password(), self.password, $VAR, ${VAR}, {{ var }}, <placeholder>.
+    if any(ch in value for ch in "([.$<{*"):
+        return False
+    if op == ":":
+        # `password: str` / `password: Optional[str]` are annotations;
+        # a non-type value after the colon is a YAML literal.
+        return not _TYPE_NAME_RE.match(value)
+    # `password = user_password` is a variable reference (pure identifier);
+    # an unquoted value containing digits is a literal. Pure-alpha values
+    # after `=` are
+    # treated as references — quote real passwords to have them caught.
+    return not re.fullmatch(r"[A-Za-z_][A-Za-z_]*", value)
+
+
+def _password_hits(line: str, lineno: int, source: str,
+                   spans: list[tuple[int, int]]) -> list[SecretHit]:
+    hits = []
+    for match in _PASSWORD_RE.finditer(line):
+        op = match.group("op") or "="
+        if not _is_literal_password(op, match.group("value")):
+            continue
+        start, end = match.span()
+        if any(start < s_end and s_start < end for s_start, s_end in spans):
+            continue
+        spans.append((start, end))
+        hits.append(SecretHit(kind="password_assignment", line=lineno,
+                              excerpt=_redact(match.group(0)),
+                              source=source,
+                              fingerprint=_fingerprint(
+                                  "password_assignment", match.group(0))))
+    return hits
 
 
 @dataclass
@@ -81,15 +157,16 @@ def scan_secrets(text: str, source: str = "", entropy: bool = False,
                  entropy_threshold: float = DEFAULT_ENTROPY_THRESHOLD) -> list[SecretHit]:
     """Return every likely-secret hit. Empty list means clean.
 
-    Lines carrying the inline allowlist marker ``cmk:allow`` are skipped
-    (test fixtures, documented fake examples). Overlapping matches on the
+    Lines carrying an inline allowlist comment (``# cmk:allow``,
+    ``// cmk:allow``, …) are skipped (test fixtures, documented fake
+    examples); the bare marker in prose does not skip. Overlapping matches on the
     same span are reported once, under the first matching pattern. With
     ``entropy=True``, long high-entropy strings are also reported as
     ``high_entropy_string`` (opt-in: more coverage, more false positives).
     """
     hits: list[SecretHit] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
-        if ALLOW_MARKER in line:
+        if _ALLOW_RE.search(line):
             continue
         spans: list[tuple[int, int]] = []
         for kind, pattern in SECRET_PATTERNS:
@@ -102,6 +179,9 @@ def scan_secrets(text: str, source: str = "", entropy: bool = False,
                                       excerpt=_redact(match.group(0)),
                                       source=source,
                                       fingerprint=_fingerprint(kind, match.group(0))))
+        # After the specific patterns, so a known token inside a password
+        # assignment is reported under its own kind, not the generic one.
+        hits.extend(_password_hits(line, lineno, source, spans))
         if entropy:
             for match in _ENTROPY_CANDIDATE.finditer(line):
                 start, end = match.span()
@@ -148,8 +228,20 @@ def baseline_document(hits: list[SecretHit]) -> dict:
     }
 
 
-def apply_baseline(hits: list[SecretHit], baseline: dict) -> list[SecretHit]:
-    """Drop hits recorded in a baseline document; keep everything new."""
+def apply_baseline(hits: list[SecretHit], baseline: dict,
+                   ignore_source: bool = False) -> list[SecretHit]:
+    """Drop hits recorded in a baseline document; keep everything new.
+
+    With ``ignore_source``, hits match on (kind, fingerprint) alone. Prompt
+    builders use that: a baseline recorded by scanning a diff *file* must
+    still suppress the same hit when the diff arrives via stdin
+    (``git diff | cmk review --baseline baseline.json``), where the source
+    is empty.
+    """
+    if ignore_source:
+        known = {(entry.get("kind", ""), entry.get("fingerprint", ""))
+                 for entry in baseline.get("hits", [])}
+        return [h for h in hits if (h.kind, h.fingerprint) not in known]
     known = {
         (entry.get("kind", ""), entry.get("source", ""), entry.get("fingerprint", ""))
         for entry in baseline.get("hits", [])
@@ -204,8 +296,11 @@ class SecretFoundError(ValueError):
         super().__init__(f"Refusing to build prompt: possible secrets detected: {detail}")
 
 
-def assert_clean(text: str) -> None:
+def assert_clean(text: str, baseline: dict | None = None) -> None:
+    """Fail closed on likely secrets, minus baseline-recorded false positives."""
     hits = scan_secrets(text)
+    if baseline:
+        hits = apply_baseline(hits, baseline, ignore_source=True)
     if hits:
         raise SecretFoundError(hits)
 
@@ -239,20 +334,107 @@ class DiffSummary:
         return "\n".join(lines)
 
 
-def summarise_diff(diff_text: str) -> DiffSummary:
-    """Summarise a unified git diff without needing a git checkout."""
-    summary = DiffSummary()
-    current: FileChange | None = None
-    for line in diff_text.splitlines():
+def _unquote_git_path(token: str) -> str:
+    """Undo git's C-style quoting of paths with special characters."""
+    token = token.strip()
+    if len(token) >= 2 and token[0] == '"' and token[-1] == '"':
+        try:
+            return bytes(token[1:-1], "utf-8").decode("unicode_escape")
+        except (UnicodeDecodeError, ValueError):
+            return token[1:-1]
+    return token
+
+
+def _strip_ab_prefix(path: str) -> str:
+    return path[2:] if path.startswith(("a/", "b/")) else path
+
+
+def _diff_git_path(line: str) -> str:
+    """Best-effort new-side path from a ``diff --git a/… b/…`` line.
+
+    Paths may contain spaces or even ``" b/"`` itself, so a naive split
+    mis-parses them. When both sides name the same file (the common
+    case), the separator is the ``" b/"`` where a-side == b-side. The
+    ``+++`` header, when present, overrides this provisional path.
+    """
+    rest = line.removeprefix("diff --git ").strip()
+    if rest.startswith('"'):
+        # Quoted paths: "a/my file.py" "b/my file.py"
+        tokens = re.findall(r'"(?:[^"\\]|\\.)*"', rest)
+        if tokens:
+            return _strip_ab_prefix(_unquote_git_path(tokens[-1]))
+    candidates = [m.start() for m in re.finditer(r" b/", rest)]
+    for idx in candidates:
+        if rest.startswith("a/") and rest[2:idx] == rest[idx + 3:]:
+            return rest[idx + 3:]
+    if candidates:
+        return rest[candidates[0] + 3:]
+    return _strip_ab_prefix(rest)
+
+
+def _header_path(line: str) -> str:
+    """Path from a ``--- a/…`` / ``+++ b/…`` header (tab timestamp dropped)."""
+    rest = line[4:].split("\t", 1)[0].strip()
+    return _strip_ab_prefix(_unquote_git_path(rest))
+
+
+def _parse_diff_chunks(diff_text: str) -> list[tuple[str, list[str]]]:
+    """Split git or plain unified diffs into (path, lines) per file.
+
+    Plain ``diff -u`` output (no ``diff --git`` lines) is recognised by
+    its ``---``/``+++`` header pairs. The ``+++`` header is authoritative
+    for the new-side path; ``+++ /dev/null`` (deletion) keeps the old
+    path. Text that is not a diff at all yields no chunks.
+    """
+    lines = diff_text.splitlines()
+    chunks: list[tuple[str, list[str]]] = []
+    path, buf, seen_hunk = "", [], False
+
+    def flush() -> None:
+        nonlocal path, buf, seen_hunk
+        if buf:
+            chunks.append((path, buf))
+        path, buf, seen_hunk = "", [], False
+
+    for i, line in enumerate(lines):
         if line.startswith("diff --git "):
-            parts = line.split(" b/", 1)
-            path = parts[1] if len(parts) == 2 else line.removeprefix("diff --git ")
-            current = FileChange(path=path.strip())
-            summary.files.append(current)
-        elif current is not None and line.startswith("+") and not line.startswith("+++"):
-            current.additions += 1
-        elif current is not None and line.startswith("-") and not line.startswith("---"):
-            current.deletions += 1
+            flush()
+            path, buf = _diff_git_path(line), [line]
+        elif (line.startswith("--- ")
+              and i + 1 < len(lines) and lines[i + 1].startswith("+++ ")
+              and (not buf or seen_hunk)):
+            flush()  # plain unified diff: new file starts here
+            old = _header_path(line)
+            path, buf = ("" if old == "/dev/null" else old), [line]
+        elif line.startswith("--- ") and buf and not seen_hunk:
+            old = _header_path(line)
+            if not path and old != "/dev/null":
+                path = old
+            buf.append(line)
+        elif line.startswith("+++ ") and buf and not seen_hunk:
+            new = _header_path(line)
+            if new and new != "/dev/null":
+                path = new
+            buf.append(line)
+        elif buf:
+            if line.startswith("@@"):
+                seen_hunk = True
+            buf.append(line)
+    flush()
+    return chunks
+
+
+def summarise_diff(diff_text: str) -> DiffSummary:
+    """Summarise a unified diff without needing a git checkout."""
+    summary = DiffSummary()
+    for path, chunk_lines in _parse_diff_chunks(diff_text):
+        change = FileChange(path=path)
+        for line in chunk_lines:
+            if line.startswith("+") and not line.startswith("+++"):
+                change.additions += 1
+            elif line.startswith("-") and not line.startswith("---"):
+                change.deletions += 1
+        summary.files.append(change)
     return summary
 
 
@@ -264,7 +446,12 @@ def parse_log(log_text: str) -> list[str]:
         if not line:
             continue
         parts = line.split(" ", 1)
-        subjects.append(parts[1] if len(parts) == 2 and len(parts[0]) >= 7 else line)
+        # Only a hex token is a commit hash: "security: rotate tokens"
+        # is a subject, not hash "security:" + subject "rotate tokens".
+        if len(parts) == 2 and re.fullmatch(r"[0-9a-fA-F]{7,40}", parts[0]):
+            subjects.append(parts[1])
+        else:
+            subjects.append(line)
     return subjects
 
 
@@ -309,20 +496,8 @@ def _file_priority(path: str) -> int:
 
 def split_diff(diff_text: str) -> list[tuple[str, str]]:
     """Split a unified diff into (path, chunk) per file, order preserved."""
-    chunks: list[tuple[str, str]] = []
-    path, lines = "", []
-    for line in diff_text.splitlines():
-        if line.startswith("diff --git "):
-            if lines:
-                chunks.append((path, "\n".join(lines)))
-            parts = line.split(" b/", 1)
-            path = parts[1].strip() if len(parts) == 2 else line.removeprefix("diff --git ").strip()
-            lines = [line]
-        elif lines:
-            lines.append(line)
-    if lines:
-        chunks.append((path, "\n".join(lines)))
-    return chunks
+    return [(path, "\n".join(lines))
+            for path, lines in _parse_diff_chunks(diff_text)]
 
 
 @dataclass
@@ -388,22 +563,35 @@ def estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
-def conventions_section(conventions: str) -> str:
+DEFAULT_MAX_CONVENTIONS_CHARS = 8000
+
+
+def conventions_section(conventions: str,
+                        baseline: dict | None = None,
+                        max_chars: int = DEFAULT_MAX_CONVENTIONS_CHARS) -> str:
     """Render repo conventions (e.g. AGENTS.md) for injection into a prompt.
 
-    The conventions text is secret-scanned like everything else: an
-    AGENTS.md that accidentally contains a credential must not leak into
-    the prompt either.
+    The conventions text is secret-scanned like everything else (in full,
+    before truncation): an AGENTS.md that accidentally contains a
+    credential must not leak into the prompt either. Text over
+    ``max_chars`` is cut at a line boundary with an explicit marker, so a
+    huge AGENTS.md cannot crowd out the diff itself.
     """
-    if not conventions.strip():
+    text = conventions.strip()
+    if not text:
         return ""
-    assert_clean(conventions)
+    assert_clean(conventions, baseline)
+    if max_chars > 0 and len(text) > max_chars:
+        cut = text[:max_chars].rsplit("\n", 1)[0] or text[:max_chars]
+        text = (cut + f"\n…[conventions truncated: {len(text) - len(cut)} "
+                      f"of {len(text)} chars omitted; raise "
+                      "--conventions-max-chars to include more]")
     return (
         "## Repository conventions\n"
         "The repository's own conventions follow. Judge the change against "
         "them, cite the rule when you flag a violation, and do not suggest "
         "anything they forbid.\n\n"
-        f"{conventions.strip()}\n\n"
+        f"{text}\n\n"
     )
 
 
@@ -463,30 +651,40 @@ def review_effort(summary: DiffSummary) -> ReviewEffort:
                         reasons=reasons)
 
 
+def _budget_note(budget: "BudgetResult", max_chars: int) -> str:
+    """Truncation/omission warning shared by review and describe prompts."""
+    if not budget.degraded:
+        return ""
+    return (
+        f"\n\n> Budget: diff fitted to {max_chars} chars "
+        f"(~{estimate_tokens(budget.text)} tokens); "
+        f"{len(budget.included)} file(s) in full, "
+        f"{len(budget.truncated)} truncated, "
+        f"{len(budget.omitted)} omitted and listed at the end. "
+        "Flag anything you cannot judge from the included hunks."
+    )
+
 def pr_review_prompt(diff_text: str, title: str = "",
                      max_chars: int = DEFAULT_MAX_CHARS,
-                     conventions: str = "") -> str:
-    assert_clean(diff_text)
+                     conventions: str = "",
+                     baseline: dict | None = None,
+                     conventions_max_chars: int = DEFAULT_MAX_CONVENTIONS_CHARS) -> str:
+    # Every user-supplied string that lands in the prompt is scanned,
+    # including the title — not just the diff body.
+    assert_clean(diff_text, baseline)
+    assert_clean(title, baseline)
     summary = summarise_diff(diff_text)
     checklist = "\n".join(f"- [ ] {item}" for item in PR_CHECKLIST)
     heading = f"Review this pull request: {title}\n\n" if title else "Review this pull request.\n\n"
     budget = budget_diff(diff_text.strip(), max_chars=max_chars)
-    budget_note = ""
-    if budget.degraded:
-        budget_note = (
-            f"\n\n> Budget: diff fitted to {max_chars} chars "
-            f"(~{estimate_tokens(budget.text)} tokens); "
-            f"{len(budget.included)} file(s) in full, "
-            f"{len(budget.truncated)} truncated, "
-            f"{len(budget.omitted)} omitted and listed at the end. "
-            "Flag anything you cannot judge from the included hunks."
-        )
+    budget_note = _budget_note(budget, max_chars)
     return (
         heading
         + "You are reviewing as a maintainer. Be specific: cite file and line, "
           "separate blocking issues from suggestions, and do not invent code "
           "that is not in the diff.\n\n"
-        + conventions_section(conventions)
+        + conventions_section(conventions, baseline,
+                            max_chars=conventions_max_chars)
         + f"## Change summary\n{summary.render()}\n"
         + f"{review_effort(summary).render()}{budget_note}\n\n"
         + f"## Review checklist\n{checklist}\n\n"
@@ -496,9 +694,12 @@ def pr_review_prompt(diff_text: str, title: str = "",
 
 def pr_describe_prompt(diff_text: str, title: str = "",
                        max_chars: int = DEFAULT_MAX_CHARS,
-                       conventions: str = "") -> str:
+                       conventions: str = "",
+                       baseline: dict | None = None,
+                       conventions_max_chars: int = DEFAULT_MAX_CONVENTIONS_CHARS) -> str:
     """Prompt asking the agent to draft a PR title/description from a diff."""
-    assert_clean(diff_text)
+    assert_clean(diff_text, baseline)
+    assert_clean(title, baseline)
     summary = summarise_diff(diff_text)
     budget = budget_diff(diff_text.strip(), max_chars=max_chars)
     title_note = f"Working title: {title}\n\n" if title else ""
@@ -519,39 +720,110 @@ def pr_describe_prompt(diff_text: str, title: str = "",
           "6. **Risk & rollback** — blast radius, migration/config impact, "
           "and how to revert safely.\n"
           "7. **Labels** — suggested labels from the type and touched areas.\n\n"
-        + conventions_section(conventions)
-        + f"## Change summary\n{summary.render()}\n\n"
+        + conventions_section(conventions, baseline,
+                            max_chars=conventions_max_chars)
+        + f"## Change summary\n{summary.render()}"
+        + f"{_budget_note(budget, max_chars)}\n\n"
         + f"## Diff\n```diff\n{budget.text}\n```\n"
     )
 
 
-# Fixed triage schema: agent output becomes machine-checkable (labels can be
-# validated against an allowlist, priority drives escalation) instead of
-# free-form prose a maintainer must re-read.
-TRIAGE_SCHEMA: dict = {
-    "type": "bug | feature | question | docs | security",
-    "priority": "P0 | P1 | P2 | P3",
-    "component": "string — affected area/module, or 'unknown'",
-    "severity": "string — who is affected and how badly",
-    "missing_info": ["string — each fact still needed to reproduce/decide"],
-    "needs_info": "boolean — true if blocked on reporter reply",
-    "duplicate_of": "string — issue ref if likely duplicate, else null",
-    "suggested_labels": ["string"],
-    "first_reply_draft": "string — polite maintainer reply, Markdown",
-    "confidence": "high | medium | low",
+# Triage output contract: a real JSON Schema (draft 2020-12), so agent
+# output is machine-checkable — `cmk triage --schema` prints it for any
+# JSON Schema validator, and `cmk triage --validate-output` checks a
+# reply against it with the built-in validator below (no dependencies).
+TRIAGE_JSON_SCHEMA: dict = {
+    "$schema": "https://json-schema.org/draft/2020-12/schema",
+    "$id": "https://github.com/z1620697325/codex-maintainer-kit/triage.schema.json",
+    "title": "cmk issue triage output",
+    "type": "object",
+    "additionalProperties": False,
+    "required": ["type", "priority", "component", "severity", "missing_info",
+                 "needs_info", "duplicate_of", "suggested_labels",
+                 "first_reply_draft", "confidence"],
+    "properties": {
+        "type": {"type": "string",
+                 "enum": ["bug", "feature", "question", "docs", "security"],
+                 "description": "Issue category"},
+        "priority": {"type": "string", "enum": ["P0", "P1", "P2", "P3"],
+                     "description": "P0 = drop everything, P3 = whenever"},
+        "component": {"type": "string",
+                      "description": "Affected area/module, or 'unknown'"},
+        "severity": {"type": "string",
+                     "description": "Who is affected and how badly"},
+        "missing_info": {"type": "array", "items": {"type": "string"},
+                         "description": "Each fact still needed to "
+                                        "reproduce/decide"},
+        "needs_info": {"type": "boolean",
+                       "description": "True if blocked on reporter reply"},
+        "duplicate_of": {"type": ["string", "null"],
+                         "description": "Issue ref if likely duplicate, "
+                                        "else null"},
+        "suggested_labels": {"type": "array", "items": {"type": "string"}},
+        "first_reply_draft": {"type": "string",
+                              "description": "Polite maintainer reply, "
+                                             "Markdown"},
+        "confidence": {"type": "string",
+                       "enum": ["high", "medium", "low"]},
+    },
 }
 
+# Backwards-compatible alias (pre-0.9 this held a descriptive sketch).
+TRIAGE_SCHEMA = TRIAGE_JSON_SCHEMA
 
-def issue_triage_prompt(issue_text: str) -> str:
-    assert_clean(issue_text)
-    schema = json.dumps(TRIAGE_SCHEMA, indent=2)
+
+def validate_triage_output(data) -> list[str]:
+    """Validate a triage reply against TRIAGE_JSON_SCHEMA.
+
+    Returns a list of human-readable errors; empty means valid. This is a
+    deliberately small validator for exactly this schema (required keys,
+    no extra keys, types, enums, string arrays) — feed the schema itself
+    to a full JSON Schema validator if you need one.
+    """
+    if not isinstance(data, dict):
+        return [f"top level must be a JSON object, got {type(data).__name__}"]
+    errors: list[str] = []
+    props = TRIAGE_JSON_SCHEMA["properties"]
+    for key in TRIAGE_JSON_SCHEMA["required"]:
+        if key not in data:
+            errors.append(f"missing required field: {key}")
+    for key in data:
+        if key not in props:
+            errors.append(f"unexpected field: {key}")
+    for key, spec in props.items():
+        if key not in data:
+            continue
+        value = data[key]
+        types = spec["type"] if isinstance(spec["type"], list) else [spec["type"]]
+        type_ok = any(
+            (t == "string" and isinstance(value, str))
+            or (t == "boolean" and isinstance(value, bool))
+            or (t == "array" and isinstance(value, list))
+            or (t == "null" and value is None)
+            for t in types)
+        if not type_ok:
+            errors.append(f"{key}: expected {'/'.join(types)}, "
+                          f"got {type(value).__name__}")
+            continue
+        if "enum" in spec and value not in spec["enum"]:
+            errors.append(f"{key}: {value!r} not in {spec['enum']}")
+        if spec["type"] == "array" and not all(
+                isinstance(item, str) for item in value):
+            errors.append(f"{key}: every item must be a string")
+    return errors
+
+
+def issue_triage_prompt(issue_text: str,
+                        baseline: dict | None = None) -> str:
+    assert_clean(issue_text, baseline)
+    schema = json.dumps(TRIAGE_JSON_SCHEMA, indent=2)
     return (
         "Triage this GitHub issue as a maintainer.\n\n"
-        "Reply with a single JSON object matching this schema exactly "
+        "Reply with a single JSON object matching this JSON Schema exactly "
         "(no prose outside the JSON). Use `needs_info: true` when you "
         "cannot reproduce or decide without the reporter, list each missing "
         "fact separately, and never suggest closing a security report.\n\n"
-        f"## Output schema\n```json\n{schema}\n```\n\n"
+        f"## Output schema (JSON Schema)\n```json\n{schema}\n```\n\n"
         f"## Issue\n{issue_text.strip()}\n"
     )
 
@@ -691,14 +963,20 @@ def suggest_semver(entries: list[CommitEntry],
 
 
 def release_notes_prompt(log_text: str, version: str = "",
-                         current_version: str = "") -> str:
-    assert_clean(log_text)
+                         current_version: str = "",
+                         baseline: dict | None = None) -> str:
+    assert_clean(log_text, baseline)
+    assert_clean(version, baseline)
+    assert_clean(current_version, baseline)
     entries = parse_commits(log_text)
     groups, dropped = group_commits(entries)
-    bump, suggested = suggest_semver(entries, current_version or version)
+    # --version names the release being drafted (the target); only
+    # --current-version may seed the next-version arithmetic. Feeding the
+    # target in as "current" suggested a version past the target itself.
+    bump, suggested = suggest_semver(entries, current_version)
     if suggested:
         semver_note = (f"Suggested next version: {suggested} "
-                       f"({bump} bump from {current_version or version}).\n\n")
+                       f"({bump} bump from {current_version}).\n\n")
     else:
         semver_note = f"Suggested bump: {bump} (pass --current-version for a number).\n\n"
     heading = f"Draft release notes for {version}.\n\n" if version else "Draft release notes.\n\n"

@@ -1,2 +1,2 @@
 """Codex Maintainer Kit: turn repo activity into Codex-ready maintainer prompts."""
-__version__ = "0.8.0"
+__version__ = "0.9.0"
