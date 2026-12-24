@@ -6,8 +6,11 @@ calls a model itself and never sends your code anywhere.
 """
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import re
+from collections import Counter
 from dataclasses import dataclass, field
 
 # --- Fail-closed secret scan -------------------------------------------------
@@ -46,18 +49,43 @@ class SecretHit:
     kind: str
     line: int
     excerpt: str  # redacted
+    source: str = ""  # file the hit came from, when scanning files
+    fingerprint: str = ""  # stable hash of kind+match, for baselines
 
 
 def _redact(text: str) -> str:
     return text[:4] + "…[redacted]" if len(text) > 4 else "[redacted]"
 
 
-def scan_secrets(text: str) -> list[SecretHit]:
+def _fingerprint(kind: str, matched: str) -> str:
+    return hashlib.sha256(f"{kind}\0{matched}".encode()).hexdigest()[:16]
+
+
+def shannon_entropy(text: str) -> float:
+    """Shannon entropy in bits per character."""
+    if not text:
+        return 0.0
+    counts = Counter(text)
+    n = len(text)
+    return -sum((c / n) * math.log2(c / n) for c in counts.values())
+
+
+# High-entropy candidates: long token-shaped strings. Pure hex (git SHAs,
+# hashes) tops out at 4.0 bits/char, so the default 4.5 threshold leaves
+# them alone while catching random base64-ish keys with no known prefix.
+_ENTROPY_CANDIDATE = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
+DEFAULT_ENTROPY_THRESHOLD = 4.5
+
+
+def scan_secrets(text: str, source: str = "", entropy: bool = False,
+                 entropy_threshold: float = DEFAULT_ENTROPY_THRESHOLD) -> list[SecretHit]:
     """Return every likely-secret hit. Empty list means clean.
 
     Lines carrying the inline allowlist marker ``cmk:allow`` are skipped
     (test fixtures, documented fake examples). Overlapping matches on the
-    same span are reported once, under the first matching pattern.
+    same span are reported once, under the first matching pattern. With
+    ``entropy=True``, long high-entropy strings are also reported as
+    ``high_entropy_string`` (opt-in: more coverage, more false positives).
     """
     hits: list[SecretHit] = []
     for lineno, line in enumerate(text.splitlines(), start=1):
@@ -70,19 +98,102 @@ def scan_secrets(text: str) -> list[SecretHit]:
                 if any(start < s_end and s_start < end for s_start, s_end in spans):
                     continue
                 spans.append((start, end))
-                hits.append(SecretHit(kind=kind, line=lineno, excerpt=_redact(match.group(0))))
+                hits.append(SecretHit(kind=kind, line=lineno,
+                                      excerpt=_redact(match.group(0)),
+                                      source=source,
+                                      fingerprint=_fingerprint(kind, match.group(0))))
+        if entropy:
+            for match in _ENTROPY_CANDIDATE.finditer(line):
+                start, end = match.span()
+                if any(start < s_end and s_start < end for s_start, s_end in spans):
+                    continue
+                token = match.group(0)
+                if shannon_entropy(token) >= entropy_threshold:
+                    spans.append((start, end))
+                    hits.append(SecretHit(
+                        kind="high_entropy_string", line=lineno,
+                        excerpt=_redact(token), source=source,
+                        fingerprint=_fingerprint("high_entropy_string", token)))
     return hits
 
 
-def scan_report(text: str) -> dict:
+def scan_report(text: str, source: str = "") -> dict:
     """Machine-readable scan result for ``cmk scan --json`` / CI use."""
-    hits = scan_secrets(text)
+    return report_for_hits(scan_secrets(text, source=source))
+
+
+def report_for_hits(hits: list[SecretHit]) -> dict:
     return {
         "clean": not hits,
         "hit_count": len(hits),
         "hits": [
-            {"kind": h.kind, "line": h.line, "excerpt": h.excerpt} for h in hits
+            {"kind": h.kind, "line": h.line, "excerpt": h.excerpt,
+             "source": h.source, "fingerprint": h.fingerprint}
+            for h in hits
         ],
+    }
+
+
+# --- Baseline: known false positives, recorded once -------------------------
+# A baseline pins hits by fingerprint (hash of kind+match, never the secret
+# itself) so CI stays green on reviewed fixtures while new hits still fail.
+
+def baseline_document(hits: list[SecretHit]) -> dict:
+    return {
+        "version": 1,
+        "hits": [
+            {"kind": h.kind, "source": h.source, "fingerprint": h.fingerprint}
+            for h in hits
+        ],
+    }
+
+
+def apply_baseline(hits: list[SecretHit], baseline: dict) -> list[SecretHit]:
+    """Drop hits recorded in a baseline document; keep everything new."""
+    known = {
+        (entry.get("kind", ""), entry.get("source", ""), entry.get("fingerprint", ""))
+        for entry in baseline.get("hits", [])
+    }
+    return [h for h in hits
+            if (h.kind, h.source, h.fingerprint) not in known]
+
+
+def sarif_report(hits: list[SecretHit], version: str = "") -> dict:
+    """SARIF 2.1.0 report for GitHub code scanning / editor integration."""
+    kinds = sorted({h.kind for h in hits})
+    return {
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {"driver": {
+                "name": "codex-maintainer-kit",
+                "version": version,
+                "informationUri": "https://github.com/z1620697325/codex-maintainer-kit",
+                "rules": [
+                    {"id": kind,
+                     "name": kind,
+                     "shortDescription": {"text": f"Likely secret: {kind}"},
+                     "fullDescription": {
+                         "text": "Fail-closed secret scan hit; remove and rotate."}}
+                    for kind in kinds
+                ],
+            }},
+            "results": [
+                {
+                    "ruleId": h.kind,
+                    "level": "error",
+                    "message": {"text": f"Likely secret ({h.kind}): {h.excerpt}"},
+                    "locations": [{
+                        "physicalLocation": {
+                            "artifactLocation": {"uri": h.source or "stdin"},
+                            "region": {"startLine": h.line},
+                        }
+                    }],
+                    "partialFingerprints": {"cmkFingerprint": h.fingerprint},
+                }
+                for h in hits
+            ],
+        }],
     }
 
 
@@ -277,8 +388,84 @@ def estimate_tokens(text: str) -> int:
     return max(1, len(text) // 4)
 
 
+def conventions_section(conventions: str) -> str:
+    """Render repo conventions (e.g. AGENTS.md) for injection into a prompt.
+
+    The conventions text is secret-scanned like everything else: an
+    AGENTS.md that accidentally contains a credential must not leak into
+    the prompt either.
+    """
+    if not conventions.strip():
+        return ""
+    assert_clean(conventions)
+    return (
+        "## Repository conventions\n"
+        "The repository's own conventions follow. Judge the change against "
+        "them, cite the rule when you flag a violation, and do not suggest "
+        "anything they forbid.\n\n"
+        f"{conventions.strip()}\n\n"
+    )
+
+
+# --- Review-effort signal ----------------------------------------------------
+# A 1-5 effort grade from diff scale, so maintainers can triage their queue
+# and agents know how deep to go. Security-sensitive paths raise the grade.
+
+_SENSITIVE_HINTS = ("auth", "login", "password", "token", "secret",
+                    "migration", ".github/workflows/", "Dockerfile",
+                    "permissions", "crypto")
+
+_EFFORT_LEVELS = [
+    (1, "trivial", "~5 min"),
+    (2, "small", "~15 min"),
+    (3, "moderate", "~30-45 min"),
+    (4, "large", "~1-2 h"),
+    (5, "extra-large", "half a day; consider splitting"),
+]
+
+
+@dataclass
+class ReviewEffort:
+    level: int
+    label: str
+    estimate: str
+    reasons: list[str] = field(default_factory=list)
+
+    def render(self) -> str:
+        detail = "; ".join(self.reasons)
+        return (f"Review effort: {self.level}/5 ({self.label}, {self.estimate})"
+                + (f" — {detail}" if detail else ""))
+
+
+def review_effort(summary: DiffSummary) -> ReviewEffort:
+    lines = summary.total_additions + summary.total_deletions
+    files = len(summary.files)
+    source_files = sum(1 for f in summary.files if _file_priority(f.path) == 0)
+    sensitive = [f.path for f in summary.files
+                 if any(h in f.path.lower() for h in _SENSITIVE_HINTS)]
+    score = 1
+    if lines > 50 or files > 3:
+        score = 2
+    if lines > 200 or files > 8:
+        score = 3
+    if lines > 600 or files > 20:
+        score = 4
+    if lines > 1500 or files > 40:
+        score = 5
+    reasons = [f"{files} file(s), {lines} changed line(s)"]
+    if sensitive and score < 5:
+        score += 1
+        reasons.append(f"security-sensitive path(s): {', '.join(sensitive[:3])}")
+    if source_files == 0 and files:
+        reasons.append("no source files (docs/tests/generated only)")
+    level, label, estimate = _EFFORT_LEVELS[score - 1]
+    return ReviewEffort(level=level, label=label, estimate=estimate,
+                        reasons=reasons)
+
+
 def pr_review_prompt(diff_text: str, title: str = "",
-                     max_chars: int = DEFAULT_MAX_CHARS) -> str:
+                     max_chars: int = DEFAULT_MAX_CHARS,
+                     conventions: str = "") -> str:
     assert_clean(diff_text)
     summary = summarise_diff(diff_text)
     checklist = "\n".join(f"- [ ] {item}" for item in PR_CHECKLIST)
@@ -299,14 +486,17 @@ def pr_review_prompt(diff_text: str, title: str = "",
         + "You are reviewing as a maintainer. Be specific: cite file and line, "
           "separate blocking issues from suggestions, and do not invent code "
           "that is not in the diff.\n\n"
-        + f"## Change summary\n{summary.render()}{budget_note}\n\n"
+        + conventions_section(conventions)
+        + f"## Change summary\n{summary.render()}\n"
+        + f"{review_effort(summary).render()}{budget_note}\n\n"
         + f"## Review checklist\n{checklist}\n\n"
         + f"## Diff\n```diff\n{budget.text}\n```\n"
     )
 
 
 def pr_describe_prompt(diff_text: str, title: str = "",
-                       max_chars: int = DEFAULT_MAX_CHARS) -> str:
+                       max_chars: int = DEFAULT_MAX_CHARS,
+                       conventions: str = "") -> str:
     """Prompt asking the agent to draft a PR title/description from a diff."""
     assert_clean(diff_text)
     summary = summarise_diff(diff_text)
@@ -329,6 +519,7 @@ def pr_describe_prompt(diff_text: str, title: str = "",
           "6. **Risk & rollback** — blast radius, migration/config impact, "
           "and how to revert safely.\n"
           "7. **Labels** — suggested labels from the type and touched areas.\n\n"
+        + conventions_section(conventions)
         + f"## Change summary\n{summary.render()}\n\n"
         + f"## Diff\n```diff\n{budget.text}\n```\n"
     )
@@ -398,15 +589,29 @@ class CommitEntry:
     scope: str = ""
     breaking: bool = False
     group: str = "Other"
+    body: str = ""
+    breaking_note: str = ""
 
 
-def classify_commit(subject: str) -> CommitEntry:
-    """Classify one commit subject by Conventional Commits rules."""
-    breaking = "BREAKING CHANGE" in subject or "BREAKING-CHANGE" in subject
+_BREAKING_FOOTER_RE = re.compile(
+    r"^BREAKING[ -]CHANGE:\s*(.+)$", re.MULTILINE)
+
+
+def classify_commit(subject: str, body: str = "") -> CommitEntry:
+    """Classify one commit by Conventional Commits rules.
+
+    Breaking is detected from the ``!`` marker, a ``BREAKING CHANGE:``
+    footer in the body, or the marker appearing in the subject.
+    """
+    footer = _BREAKING_FOOTER_RE.search(body)
+    breaking = bool(footer) or "BREAKING CHANGE" in subject \
+        or "BREAKING-CHANGE" in subject
+    note = footer.group(1).strip() if footer else ""
     match = _CONVENTIONAL_RE.match(subject)
     if not match:
         group = "Breaking changes" if breaking else "Other"
-        return CommitEntry(subject=subject, breaking=breaking, group=group)
+        return CommitEntry(subject=subject, breaking=breaking, group=group,
+                           body=body, breaking_note=note)
     ctype = match.group("type").lower()
     breaking = breaking or bool(match.group("bang"))
     group = "Breaking changes" if breaking else _TYPE_GROUPS.get(ctype, "Other")
@@ -416,31 +621,95 @@ def classify_commit(subject: str) -> CommitEntry:
         scope=match.group("scope") or "",
         breaking=breaking,
         group=group,
+        body=body,
+        breaking_note=note,
     )
 
 
-def group_commits(subjects: list[str]) -> tuple[dict[str, list[CommitEntry]], int]:
-    """Group subjects in GROUP_ORDER; returns (groups, dropped_merge_count)."""
+def parse_commits(log_text: str) -> list[CommitEntry]:
+    """Parse git log output into classified entries with bodies.
+
+    Full format (recommended, keeps bodies and BREAKING footers)::
+
+        git log --pretty=format:'%H%n%s%n%b%x1e'
+
+    Plain ``git log --oneline`` still works (subjects only).
+    """
+    if "\x1e" in log_text:
+        entries = []
+        for record in log_text.split("\x1e"):
+            lines = [ln for ln in record.strip().splitlines()]
+            if not lines:
+                continue
+            # First line is the hash when it looks like one.
+            if re.fullmatch(r"[0-9a-f]{7,40}", lines[0].strip()):
+                lines = lines[1:]
+            if not lines:
+                continue
+            subject, body = lines[0].strip(), "\n".join(lines[1:]).strip()
+            entries.append(classify_commit(subject, body))
+        return entries
+    return [classify_commit(subject) for subject in parse_log(log_text)]
+
+
+def group_commits(items) -> tuple[dict[str, list[CommitEntry]], int]:
+    """Group subjects/entries in GROUP_ORDER; returns (groups, merge_count)."""
     groups: dict[str, list[CommitEntry]] = {name: [] for name in GROUP_ORDER}
     dropped = 0
-    for subject in subjects:
-        if subject.startswith("Merge "):
+    for item in items:
+        entry = item if isinstance(item, CommitEntry) else classify_commit(item)
+        if entry.subject.startswith("Merge "):
             dropped += 1
             continue
-        entry = classify_commit(subject)
         groups[entry.group].append(entry)
     return {name: entries for name, entries in groups.items() if entries}, dropped
 
 
-def release_notes_prompt(log_text: str, version: str = "") -> str:
+def suggest_semver(entries: list[CommitEntry],
+                   current: str = "") -> tuple[str, str]:
+    """Suggest (bump, next_version) from classified commits.
+
+    Breaking -> major, feat -> minor, anything else -> patch. On 0.x
+    versions breaking changes bump minor instead (semver spec item 4).
+    ``next_version`` is empty when ``current`` is not a parseable x.y.z.
+    """
+    if any(e.breaking for e in entries):
+        bump = "major"
+    elif any(e.type == "feat" for e in entries):
+        bump = "minor"
+    else:
+        bump = "patch"
+    match = re.fullmatch(r"v?(\d+)\.(\d+)\.(\d+)", current.strip())
+    if not match:
+        return bump, ""
+    major, minor, patch = (int(g) for g in match.groups())
+    if bump == "major" and major > 0:
+        return bump, f"{major + 1}.0.0"
+    if bump in ("major", "minor"):
+        return bump, f"{major}.{minor + 1}.0"
+    return bump, f"{major}.{minor}.{patch + 1}"
+
+
+def release_notes_prompt(log_text: str, version: str = "",
+                         current_version: str = "") -> str:
     assert_clean(log_text)
-    subjects = parse_log(log_text)
-    groups, dropped = group_commits(subjects)
+    entries = parse_commits(log_text)
+    groups, dropped = group_commits(entries)
+    bump, suggested = suggest_semver(entries, current_version or version)
+    if suggested:
+        semver_note = (f"Suggested next version: {suggested} "
+                       f"({bump} bump from {current_version or version}).\n\n")
+    else:
+        semver_note = f"Suggested bump: {bump} (pass --current-version for a number).\n\n"
     heading = f"Draft release notes for {version}.\n\n" if version else "Draft release notes.\n\n"
     sections = []
-    for name, entries in groups.items():
-        bullets = "\n".join(f"- {e.subject}" for e in entries)
-        sections.append(f"### {name} ({len(entries)})\n{bullets}")
+    for name, group_entries in groups.items():
+        bullets = []
+        for e in group_entries:
+            bullets.append(f"- {e.subject}")
+            if e.breaking_note:
+                bullets.append(f"  - BREAKING: {e.breaking_note}")
+        sections.append(f"### {name} ({len(group_entries)})\n" + "\n".join(bullets))
     body = "\n\n".join(sections) if sections else "(no commits)"
     dropped_note = f"\n\n({dropped} merge commit(s) dropped as noise.)" if dropped else ""
     return (
@@ -449,5 +718,6 @@ def release_notes_prompt(log_text: str, version: str = "") -> str:
           "breaking changes first. Rewrite each line for users (not "
           "developers), keep the grouping, call out breaking changes and "
           "migration steps first, and drop chore/ci/test noise from Other.\n\n"
+        + semver_note
         + f"## Commits by group\n{body}{dropped_note}\n"
     )
