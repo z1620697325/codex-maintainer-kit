@@ -1,5 +1,41 @@
 # Changelog
 
+## 0.8.0 — 2026-12-24
+
+- `cmk notes` reads commit bodies: full-log input
+  (`git log --pretty=format:'%H%n%s%n%b%x1e'`) surfaces
+  `BREAKING CHANGE:` footers under their commits; `--oneline` still works.
+- Semver suggestion: breaking → major, `feat` → minor, else patch
+  (0.x breaking → minor); `--current-version v0.7.0` prints the exact
+  next version in the prompt.
+- Review-effort signal: `cmk review` grades the diff 1–5
+  (trivial → extra-large, with a time estimate) from files/lines, raised
+  when security-sensitive paths (auth, workflows, migrations…) change.
+
+## 0.7.0 — 2026-12-24
+
+- `cmk scan --entropy`: opt-in Shannon-entropy detection of long
+  high-entropy strings with no known prefix (`--entropy-threshold`,
+  default 4.5 bits/char; pure-hex hashes stay under it).
+- Baseline files: `--write-baseline PATH` records current hits by
+  fingerprint (hash of kind+match, never the secret); `--baseline PATH`
+  suppresses exactly those known false positives, new hits still fail.
+- `cmk scan --sarif`: SARIF 2.1.0 report for GitHub code scanning and
+  editor integration, with rules, locations and partial fingerprints.
+
+## 0.6.0 — 2026-12-24
+
+- CI fixed: Python 3.9 dropped (matrix 3.10–3.12, `fail-fast: false`);
+  `requires-python` is now `>=3.10`.
+- `--conventions [PATH]` for `cmk review` / `cmk describe`: injects repo
+  conventions (default `./AGENTS.md`) into the prompt so the agent judges
+  against your rules; the conventions text is secret-scanned too.
+- GitHub Action example (`examples/github-action.yml`): scans the PR diff
+  and uploads a review prompt artifact — no model call, no API key.
+- `.pre-commit-hooks.yaml` ships a `cmk-scan` hook; `cmk scan` now accepts
+  multiple files (as pre-commit passes them) and reports the source file
+  in text and `--json` output.
+
 ## 0.5.0 — 2026-12-24
 
 - New `cmk describe`: PR description prompt from a diff (Conventional

@@ -37,7 +37,7 @@ you already use.
 
 ## Install
 
-Requires Python 3.9+. No third-party dependencies.
+Requires Python 3.10+. No third-party dependencies.
 
 ```bash
 git clone https://github.com/z1620697325/codex-maintainer-kit.git
@@ -62,12 +62,15 @@ produced by running the command on those files.
 
 ```bash
 git diff main...HEAD | cmk review --title "Add retry logic"
+git diff main...HEAD | cmk review --conventions   # inject ./AGENTS.md rules
 # or: cmk review examples/sample.diff --title "Add retry logic"
 ```
 
 Produces a maintainer review prompt with a change summary
 (files, +/- lines), a review checklist (correctness, tests, security,
-compatibility, docs) and the diff itself, fenced and ready to paste into
+compatibility, docs), a 1–5 **review-effort** grade from diff scale
+(security-sensitive paths raise it) and the diff itself, fenced and ready
+to paste into
 Codex.
 
 Large diffs are fitted to a budget (default 30,000 chars) instead of being
@@ -214,6 +217,12 @@ Version: 0.4.2, Python 3.11, Linux.
 
 ### Release notes prompt
 
+Feed it a full log so bodies and `BREAKING CHANGE:` footers are read
+(`git log --pretty=format:'%H%n%s%n%b%x1e'`), or plain `--oneline`.
+With `--current-version` it also suggests the next semver
+(breaking → major, `feat` → minor, else patch; 0.x breaking → minor).
+
+
 ```bash
 git log --oneline v0.1.0..HEAD | cmk notes --version v0.2.0
 ```
@@ -251,13 +260,22 @@ The commits below are pre-grouped by Conventional Commits type, breaking changes
 git diff --cached | cmk scan   # exit 0 = clean, exit 2 = likely secret found
 cmk scan examples/sample.diff
 cmk scan --json examples/sample.diff   # {"clean": true, "hit_count": 0, "hits": []}
+cmk scan --entropy .env.example        # also flag high-entropy strings
+cmk scan --sarif src/ > cmk.sarif      # SARIF for GitHub code scanning
+cmk scan --write-baseline baseline.json tests/   # record known fixtures
+cmk scan --baseline baseline.json tests/         # suppress only those
 ```
 
 Detects AWS, GitHub (classic + fine-grained), GitLab, OpenAI, Anthropic,
 Google, Slack (tokens + webhooks), Stripe, npm, PyPI, Discord webhooks and
 SendGrid keys, plus private-key blocks, bearer tokens, password assignments
 and JWTs. Hits are reported redacted, and `--json` gives a machine-readable
-report for CI/editor integration.
+report for CI/editor integration, and `--sarif` emits SARIF 2.1.0 for
+GitHub code scanning. `--entropy` additionally flags long high-entropy
+strings with no known prefix (opt-in; pure-hex hashes stay under the
+default 4.5 bits/char threshold). Reviewed false positives can be pinned
+in a baseline file by fingerprint — the secret itself is never stored —
+and `--baseline` then suppresses exactly those hits while new ones fail.
 
 Test fixtures with fake values can opt out per line with an inline
 allowlist marker — the rest of the file is still scanned:
@@ -305,8 +323,11 @@ Add the inline marker `cmk:allow` to that line; only that line is skipped.
 Use it sparingly — an allowed line is never checked again.
 
 **Can I use it in CI?**
-Yes — `cmk scan` exits `2` on a hit and `0` when clean, so it drops into a
-pre-commit hook or CI step as-is.
+Yes — `cmk scan` exits `2` on a hit and `0` when clean. A ready-made
+workflow lives in [`examples/github-action.yml`](examples/github-action.yml)
+(scans the PR diff, uploads a review prompt as an artifact), and the repo
+ships [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) so
+[pre-commit](https://pre-commit.com) users can add the `cmk-scan` hook.
 
 **How is this different from a PR-review bot?**
 Bots post comments and need repo access plus a model key. This kit never
@@ -319,7 +340,7 @@ leaves every decision with the maintainer.
 python3 -m unittest discover -s tests -v
 ```
 
-CI runs the test suite on Python 3.9–3.12 for every push and pull request.
+CI runs the test suite on Python 3.10–3.12 for every push and pull request.
 See [CONTRIBUTING.md](CONTRIBUTING.md) for how to propose changes and
 [SECURITY.md](SECURITY.md) for reporting security issues. Design notes from
 surveying neighbouring tools live in
@@ -327,7 +348,6 @@ surveying neighbouring tools live in
 
 ## Roadmap
 
-- Optional `AGENTS.md` / repo-conventions injection into review prompts
 - Maintainer dashboard: open PR/issue ageing summary prompt
 
 ## License

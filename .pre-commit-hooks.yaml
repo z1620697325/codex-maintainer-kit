@@ -1,0 +1,14 @@
+# pre-commit hook definitions for codex-maintainer-kit.
+# Usage in a consumer repo's .pre-commit-config.yaml:
+#
+#   repos:
+#     - repo: https://github.com/z1620697325/codex-maintainer-kit
+#       rev: v0.6.0
+#       hooks:
+#         - id: cmk-scan
+- id: cmk-scan
+  name: cmk secret scan
+  description: Fail-closed scan for likely secrets before they are committed.
+  entry: cmk scan
+  language: python
+  types: [text]
