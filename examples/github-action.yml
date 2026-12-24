@@ -3,6 +3,14 @@
 # It scans the PR diff for likely secrets (fail-closed) and uploads a
 # ready-to-paste Codex review prompt as a build artifact. It never calls
 # a model and needs no API key or extra permissions.
+#
+# Security notes:
+# - PR title / base ref are passed via env:, never interpolated into run:
+#   shell commands. A crafted PR title must not become shell code.
+# - The pip install is pinned to a full commit SHA (supply-chain hygiene).
+#   Replace <full-commit-sha> with the commit you reviewed; once release
+#   tags exist, pin to a tag (e.g. @v0.9.0) instead. Do not install from a
+#   floating branch.
 name: cmk
 on:
   pull_request:
@@ -21,13 +29,18 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install codex-maintainer-kit
-        run: pip install git+https://github.com/z1620697325/codex-maintainer-kit.git
+        run: pip install "git+https://github.com/z1620697325/codex-maintainer-kit.git@<full-commit-sha>"
       - name: Secret-scan the PR diff (exit 2 blocks the job)
-        run: git diff "origin/${{ github.base_ref }}...HEAD" | cmk scan
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: git diff "origin/${BASE_REF}...HEAD" | cmk scan
       - name: Build a Codex review prompt
+        env:
+          BASE_REF: ${{ github.base_ref }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
         run: |
-          git diff "origin/${{ github.base_ref }}...HEAD" \
-            | cmk review --title "${{ github.event.pull_request.title }}" \
+          git diff "origin/${BASE_REF}...HEAD" \
+            | cmk review --title "$PR_TITLE" \
             > cmk-review-prompt.md
       - uses: actions/upload-artifact@v4
         with:
