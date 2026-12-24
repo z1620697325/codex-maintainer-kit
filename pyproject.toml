@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "codex-maintainer-kit"
-version = "0.1.0"
+version = "0.5.0"
 description = "Zero-dependency CLI that turns git diffs, issues and commit logs into Codex-ready maintainer prompts, with fail-closed secret scanning."
 readme = "README.md"
 requires-python = ">=3.9"
