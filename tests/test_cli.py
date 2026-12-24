@@ -81,3 +81,119 @@ class DescribeSchemaCliTests(unittest.TestCase):
         code, out, _ = self.run_cli(["triage", "--schema"], "")
         self.assertEqual(code, 0)
         self.assertIn("priority", _json.loads(out))
+
+
+class ConventionsCliTests(unittest.TestCase):
+    def run_cli(self, argv, stdin_text):
+        return CliTests.run_cli(self, argv, stdin_text)
+
+    def test_conventions_injected_and_missing_file_errors(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "AGENTS.md")
+            Path(path).write_text("Always run the full test suite.\n")
+            diff = "diff --git a/a.py b/a.py\n+x = 1\n"
+            code, out, _ = self.run_cli(["review", "--conventions", path], diff)
+            self.assertEqual(code, 0)
+            self.assertIn("Repository conventions", out)
+            self.assertIn("Always run the full test suite.", out)
+            code, out, _ = self.run_cli(["describe", "--conventions", path], diff)
+            self.assertIn("Always run the full test suite.", out)
+            code, _, err = self.run_cli(
+                ["review", "--conventions", os.path.join(tmp, "nope.md")], diff)
+            self.assertEqual(code, 2)
+            self.assertIn("error:", err)
+
+    def test_scan_multiple_files_reports_source(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as tmp:
+            clean = os.path.join(tmp, "clean.txt")
+            dirty = os.path.join(tmp, "dirty.txt")
+            Path(clean).write_text("hello\n")
+            Path(dirty).write_text("ghp_" + "F" * 36 + "\n")
+            code, _, err = self.run_cli(["scan", clean, dirty], "")
+            self.assertEqual(code, 2)
+            self.assertIn("dirty.txt", err)
+            code, out, _ = self.run_cli(["scan", "--json", clean, dirty], "")
+            import json as _json
+            self.assertEqual(_json.loads(out)["hits"][0]["source"], dirty)
+
+
+class ScanV07CliTests(unittest.TestCase):
+    def run_cli(self, argv, stdin_text):
+        return CliTests.run_cli(self, argv, stdin_text)
+
+    def test_entropy_opt_in(self):
+        token = "rNxHqvlJzjvaEO9UhGnqukkfQ5TkSRDcxkHtiMbT"
+        code, out, _ = self.run_cli(["scan"], "value " + token)
+        self.assertEqual(code, 0)
+        code, _, err = self.run_cli(["scan", "--entropy"], "value " + token)
+        self.assertEqual(code, 2)
+        self.assertIn("high_entropy_string", err)
+        code, out, _ = self.run_cli(
+            ["scan", "--entropy"],
+            "commit 978d0c0abcdef1234567890abcdef1234567890 ok")
+        self.assertEqual(code, 0)
+
+    def test_baseline_roundtrip_and_sarif(self):
+        import tempfile, os, json as _json
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "fixture.txt")
+            base = os.path.join(tmp, "baseline.json")
+            Path(src).write_text("ghp_" + "G" * 36 + "\n")
+            code, out, _ = self.run_cli(["scan", "--write-baseline", base, src], "")
+            self.assertEqual(code, 0)
+            self.assertNotIn("G" * 36, Path(base).read_text())
+            code, out, _ = self.run_cli(["scan", "--baseline", base, src], "")
+            self.assertEqual(code, 0)
+            # A new secret not in the baseline still fails.
+            Path(src).write_text("ghp_" + "H" * 36 + "\n")
+            code, _, _ = self.run_cli(["scan", "--baseline", base, src], "")
+            self.assertEqual(code, 2)
+            code, out, _ = self.run_cli(["scan", "--sarif", src], "")
+            self.assertEqual(code, 2)
+            sarif = _json.loads(out)
+            self.assertEqual(sarif["version"], "2.1.0")
+            result = sarif["runs"][0]["results"][0]
+            self.assertEqual(result["ruleId"], "github_token")
+            self.assertEqual(
+                result["locations"][0]["physicalLocation"]["region"]["startLine"], 1)
+
+
+class NotesV08CliTests(unittest.TestCase):
+    def run_cli(self, argv, stdin_text):
+        return CliTests.run_cli(self, argv, stdin_text)
+
+    def test_full_log_body_breaking_and_semver(self):
+        log = (
+            "abc1234def5678\n"
+            "feat(api): drop v1 endpoint\n"
+            "\n"
+            "BREAKING CHANGE: /v1 is gone, use /v2\n"
+            "\x1e\n"
+            "def5678abc1234\n"
+            "fix: typo\n"
+            "\x1e\n"
+        )
+        code, out, _ = self.run_cli(
+            ["notes", "--current-version", "v1.2.3"], log)
+        self.assertEqual(code, 0)
+        self.assertIn("### Breaking changes (1)", out)
+        self.assertIn("BREAKING: /v1 is gone, use /v2", out)
+        self.assertIn("Suggested next version: 2.0.0 (major bump", out)
+        # 0.x: breaking bumps minor
+        code, out, _ = self.run_cli(
+            ["notes", "--current-version", "v0.7.0"], log)
+        self.assertIn("Suggested next version: 0.8.0", out)
+
+    def test_review_effort_signal(self):
+        small = "diff --git a/a.py b/a.py\n+x = 1\n"
+        code, out, _ = self.run_cli(["review"], small)
+        self.assertIn("Review effort: 1/5 (trivial", out)
+        big = "".join(
+            f"diff --git a/src/auth_{i}.py b/src/auth_{i}.py\n"
+            + "\n".join("+x" for _ in range(80)) + "\n"
+            for i in range(10))
+        code, out, _ = self.run_cli(["review"], big)
+        self.assertIn("Review effort: 5/5", out)
+        self.assertIn("security-sensitive", out)
