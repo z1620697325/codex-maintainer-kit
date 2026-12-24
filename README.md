@@ -362,7 +362,11 @@ file is still scanned. The bare marker in prose or a string literal does
 not skip the line, so merely mentioning it cannot disable the scan.
 Password assignments are only flagged when the value is a literal:
 `password = None`, `password: str` annotations and
-`password = form["password"]` references pass; `password = "…"` blocks.
+`password = form["password"]` references pass; quoted literals block,
+and so do unquoted literals — including ones mixing letters, digits
+and symbols, as real `.env`/YAML values do. In config files (`.env`,
+YAML, INI, TOML, …) even a plain unquoted word blocks; in code a bare
+identifier is read as a variable reference and passes.
 
 ```python
 FIXTURE_TOKEN = "ghp_…"  # cmk:allow

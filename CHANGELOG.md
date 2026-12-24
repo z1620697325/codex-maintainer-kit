@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.9.1 — 2026-12-24
+
+Security fix (password false negatives):
+
+- `password_assignment` no longer waves through unquoted values just
+  because they contain a special character. Only explicit
+  reference/expression shapes pass (calls, subscripts, attributes,
+  `$VAR`/`${VAR}`/`{{ var }}`/`<placeholder>` interpolation, type
+  annotations, `None`/empty); unquoted values mixing letters, digits
+  and symbols — the shape real `.env`/YAML passwords take — block.
+- Bare-word values are context-aware: in config context (`.env`, YAML,
+  INI, TOML, properties/cfg/conf sources, the YAML colon form,
+  env-style upper-case assignments, or a diff hunk touching a config
+  file) they are literals and block; in code a bare identifier after
+  `=` remains a variable reference. Compound keys such as
+  `DB_PASSWORD` are now matched too.
+- Diff input without a filename (stdin/prompts) now tracks each hunk's
+  file from its `diff --git`/`+++` header, so config hunks get config
+  rules and hits name the real file.
+- First release tag: the pre-commit example now pins `rev: v0.9.1`
+  instead of tracking `main`.
+
 ## 0.9.0 — 2026-12-24
 
 Review-fix release, part 3 (scan directories, real JSON Schema):
