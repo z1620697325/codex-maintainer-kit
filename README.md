@@ -1,7 +1,7 @@
 # Codex Maintainer Kit
 
 [![CI](https://github.com/z1620697325/codex-maintainer-kit/actions/workflows/ci.yml/badge.svg)](https://github.com/z1620697325/codex-maintainer-kit/actions/workflows/ci.yml)
-[![Python 3.9+](https://img.shields.io/badge/python-3.9%2B-blue)](pyproject.toml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)](pyproject.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![Zero dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)](pyproject.toml)
 
@@ -62,7 +62,7 @@ produced by running the command on those files.
 
 ```bash
 git diff main...HEAD | cmk review --title "Add retry logic"
-git diff main...HEAD | cmk review --conventions   # inject ./AGENTS.md rules
+git diff main...HEAD | cmk review --conventions   # inject ./AGENTS.md rules (capped, --conventions-max-chars)
 # or: cmk review examples/sample.diff --title "Add retry logic"
 ```
 
@@ -169,13 +169,17 @@ diff --git a/retry.py b/retry.py
 
 ```bash
 cmk triage examples/sample-issue.md
-cmk triage --schema   # print just the output schema as JSON
+cmk triage --schema                    # print the output JSON Schema
+cmk triage --validate-output reply.json  # check an agent reply against it
 ```
 
-Asks the agent to reply with a single JSON object matching a fixed schema
-(type, priority, component, severity, missing info, needs-info flag,
-duplicate hint, labels, first-reply draft, confidence) — machine-checkable
-output instead of free-form prose.
+Asks the agent to reply with a single JSON object matching a real
+[JSON Schema](https://json-schema.org) (type, priority, component,
+severity, missing info, needs-info flag, duplicate hint, labels,
+first-reply draft, confidence) — machine-checkable output instead of
+free-form prose. `--validate-output` verifies a reply locally (required
+fields, types, enums, no extra fields) and exits 2 when it does not
+match.
 
 <details>
 <summary>Sample output</summary>
@@ -183,25 +187,95 @@ output instead of free-form prose.
 ````markdown
 Triage this GitHub issue as a maintainer.
 
-Reply with a single JSON object matching this schema exactly (no prose outside the JSON). Use `needs_info: true` when you cannot reproduce or decide without the reporter, list each missing fact separately, and never suggest closing a security report.
+Reply with a single JSON object matching this JSON Schema exactly (no prose outside the JSON). Use `needs_info: true` when you cannot reproduce or decide without the reporter, list each missing fact separately, and never suggest closing a security report.
 
-## Output schema
+## Output schema (JSON Schema)
 ```json
 {
-  "type": "bug | feature | question | docs | security",
-  "priority": "P0 | P1 | P2 | P3",
-  "component": "string \u2014 affected area/module, or 'unknown'",
-  "severity": "string \u2014 who is affected and how badly",
-  "missing_info": [
-    "string \u2014 each fact still needed to reproduce/decide"
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/z1620697325/codex-maintainer-kit/triage.schema.json",
+  "title": "cmk issue triage output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "type",
+    "priority",
+    "component",
+    "severity",
+    "missing_info",
+    "needs_info",
+    "duplicate_of",
+    "suggested_labels",
+    "first_reply_draft",
+    "confidence"
   ],
-  "needs_info": "boolean \u2014 true if blocked on reporter reply",
-  "duplicate_of": "string \u2014 issue ref if likely duplicate, else null",
-  "suggested_labels": [
-    "string"
-  ],
-  "first_reply_draft": "string \u2014 polite maintainer reply, Markdown",
-  "confidence": "high | medium | low"
+  "properties": {
+    "type": {
+      "type": "string",
+      "enum": [
+        "bug",
+        "feature",
+        "question",
+        "docs",
+        "security"
+      ],
+      "description": "Issue category"
+    },
+    "priority": {
+      "type": "string",
+      "enum": [
+        "P0",
+        "P1",
+        "P2",
+        "P3"
+      ],
+      "description": "P0 = drop everything, P3 = whenever"
+    },
+    "component": {
+      "type": "string",
+      "description": "Affected area/module, or 'unknown'"
+    },
+    "severity": {
+      "type": "string",
+      "description": "Who is affected and how badly"
+    },
+    "missing_info": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Each fact still needed to reproduce/decide"
+    },
+    "needs_info": {
+      "type": "boolean",
+      "description": "True if blocked on reporter reply"
+    },
+    "duplicate_of": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Issue ref if likely duplicate, else null"
+    },
+    "suggested_labels": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "first_reply_draft": {
+      "type": "string",
+      "description": "Polite maintainer reply, Markdown"
+    },
+    "confidence": {
+      "type": "string",
+      "enum": [
+        "high",
+        "medium",
+        "low"
+      ]
+    }
+  }
 }
 ```
 
@@ -221,6 +295,8 @@ Feed it a full log so bodies and `BREAKING CHANGE:` footers are read
 (`git log --pretty=format:'%H%n%s%n%b%x1e'`), or plain `--oneline`.
 With `--current-version` it also suggests the next semver
 (breaking → major, `feat` → minor, else patch; 0.x breaking → minor).
+`--version` is the target release being drafted and is never used as the
+current version; without `--current-version` only the bump type is given.
 
 
 ```bash
@@ -266,6 +342,9 @@ cmk scan --write-baseline baseline.json tests/   # record known fixtures
 cmk scan --baseline baseline.json tests/         # suppress only those
 ```
 
+Directories are scanned recursively (`.git`, caches, `node_modules` and
+binary files are skipped), so `cmk scan src/` works as shown.
+
 Detects AWS, GitHub (classic + fine-grained), GitLab, OpenAI, Anthropic,
 Google, Slack (tokens + webhooks), Stripe, npm, PyPI, Discord webhooks and
 SendGrid keys, plus private-key blocks, bearer tokens, password assignments
@@ -278,7 +357,12 @@ in a baseline file by fingerprint — the secret itself is never stored —
 and `--baseline` then suppresses exactly those hits while new ones fail.
 
 Test fixtures with fake values can opt out per line with an inline
-allowlist marker — the rest of the file is still scanned:
+allowlist *comment* (`# cmk:allow`, `// cmk:allow`, …) — the rest of the
+file is still scanned. The bare marker in prose or a string literal does
+not skip the line, so merely mentioning it cannot disable the scan.
+Password assignments are only flagged when the value is a literal:
+`password = None`, `password: str` annotations and
+`password = form["password"]` references pass; `password = "…"` blocks.
 
 ```python
 FIXTURE_TOKEN = "ghp_…"  # cmk:allow
@@ -319,8 +403,11 @@ Anything that accepts a pasted prompt. The prompts are plain Markdown with
 no vendor-specific syntax.
 
 **What if the secret scan false-positives on a test fixture?**
-Add the inline marker `cmk:allow` to that line; only that line is skipped.
-Use it sparingly — an allowed line is never checked again.
+Add an inline allowlist comment (`# cmk:allow`) to that line; only that
+line is skipped. Use it sparingly — an allowed line is never checked
+again. Or record it once with `cmk scan --write-baseline baseline.json`
+and pass `--baseline baseline.json` to `scan`, `review`, `describe`,
+`triage` or `notes` to suppress exactly those known hits.
 
 **Can I use it in CI?**
 Yes — `cmk scan` exits `2` on a hit and `0` when clean. A ready-made

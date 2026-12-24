@@ -3,7 +3,9 @@
 #
 #   repos:
 #     - repo: https://github.com/z1620697325/codex-maintainer-kit
-#       rev: v0.6.0
+#       # No release tags yet: use the main branch, or pin a full commit
+#       # SHA for reproducibility (rev: <full-commit-sha>).
+#       rev: main
 #       hooks:
 #         - id: cmk-scan
 - id: cmk-scan

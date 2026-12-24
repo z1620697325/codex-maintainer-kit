@@ -1,5 +1,63 @@
 # Changelog
 
+## 0.9.0 — 2026-12-24
+
+Review-fix release, part 3 (scan directories, real JSON Schema):
+
+- `cmk scan` accepts directories and scans them recursively
+  (`.git`/caches/`node_modules` and binary files skipped), so the
+  documented `cmk scan src/` / `cmk scan --sarif src/` /
+  `cmk scan --baseline … tests/` examples work as written.
+- Triage output contract is now a real JSON Schema (draft 2020-12):
+  `cmk triage --schema` prints it, the prompt embeds it, and the new
+  `cmk triage --validate-output PATH|-` checks an agent reply against
+  it (required fields, types, enums, no extra fields; exit 2 invalid).
+  `TRIAGE_SCHEMA` remains as an alias of `TRIAGE_JSON_SCHEMA`.
+- Password rule: markdown-wrapped examples (`` `password = None` ``)
+  and ellipsis placeholders (`password = "…"`) no longer false-positive;
+  the repo now passes its own scan over README/CHANGELOG/src/examples.
+
+## 0.8.2 — 2026-12-24
+
+Review-fix release, part 2 (correctness and docs):
+
+- `cmk notes` semver: `--version` is the target release and is no longer
+  fed into the next-version arithmetic as if it were the current
+  version. Without `--current-version` only the bump type is suggested.
+- `cmk describe` gains `--max-tokens` (parity with `review`) and its
+  prompt now carries the same truncation/omission budget warning when
+  the diff is degraded.
+- `--conventions` injection is size-capped (default 8000 chars,
+  `--conventions-max-chars`, 0 = no cap), cut at a line boundary with an
+  explicit marker; the full text is still secret-scanned first.
+- Diff parsing hardened: paths containing spaces or `" b/"`, renames,
+  deletions (`+++ /dev/null`) and plain `diff -u` output (no
+  `diff --git` lines) all parse; the `+++` header is authoritative.
+- `cmk notes --oneline` parsing: only a hex first token counts as a
+  commit hash, so `security: rotate tokens` is no longer truncated.
+- Docs: README badge now Python 3.10+ (matching pyproject/CI),
+  CONTRIBUTING likewise; `.pre-commit-hooks.yaml` example uses
+  `rev: main` with a note that no release tags exist yet.
+
+## 0.8.1 — 2026-12-24
+
+Review-fix release (external code review of v0.8.0):
+
+- `password_assignment` no longer false-positives on non-literals:
+  `password = None` / `""`, `password: str` annotations,
+  `password = form["password"]` and other references pass; literal
+  assignments (`password = "…"`, YAML/JSON forms) still block.
+- `cmk:allow` must be a comment (`# cmk:allow`, `// cmk:allow`, …); the
+  bare string in prose or code no longer skips the line.
+- `--baseline` now works on `review` / `describe` / `triage` / `notes`
+  too (matched by kind+fingerprint, so a baseline recorded from a diff
+  file suppresses the same hit when the diff arrives via stdin).
+- All prompt inputs are scanned, including `--title`, `--version` and
+  `--current-version` — previously only the body text was.
+- `examples/github-action.yml`: PR title / base ref pass via `env:`
+  (no shell interpolation of untrusted text) and the pip install is
+  pinned to a full commit SHA placeholder.
+
 ## 0.8.0 — 2026-12-24
 
 - `cmk notes` reads commit bodies: full-log input

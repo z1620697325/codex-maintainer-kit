@@ -5,7 +5,7 @@ Thanks for helping improve Codex Maintainer Kit.
 ## Ground rules
 
 - **Zero dependencies.** Standard library only; the kit must stay runnable
-  offline with nothing but Python 3.9+.
+  offline with nothing but Python 3.10+.
 - **Never call a model, never write to GitHub.** This tool builds prompts
   and checklists locally; the maintainer decides what to paste where.
 - **Fail-closed on secrets.** New prompt builders must run the secret scan
@@ -34,7 +34,7 @@ PYTHONPATH=src python3 -m codex_maintainer_kit --help
    can be agreed before code is written.
 2. Keep changes small and focused — one verb/behaviour per pull request.
 3. Add or update tests for every behaviour change; the suite must pass on
-   Python 3.9–3.12 (CI checks this).
+   Python 3.10–3.12 (CI checks this).
 4. Update `README.md` (including sample outputs, which must be real output
    from the current code) and add a `CHANGELOG.md` entry.
 5. Use Conventional Commits subjects (`feat:`, `fix:`, `docs:`, …) — the
