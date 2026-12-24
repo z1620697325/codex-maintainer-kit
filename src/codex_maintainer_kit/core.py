@@ -56,12 +56,29 @@ _ALLOW_RE = re.compile(r"(?:#|//|--|/\*|<!--|;|%)\s*cmk:allow\b")
 # `password = None`, `password = ""`, `password: str` (annotation),
 # `password = form["password"]`, `password = os.environ["PW"]` or
 # `password = user_password` (variable reference).
+#
+# Fail-closed rule: an unquoted value passes only when it has an explicit
+# reference/expression shape (call, subscript, attribute, identifier in
+# code, $VAR/${VAR}/{{ var }}/<placeholder> interpolation). Everything
+# else — in particular unquoted values mixing letters, digits and symbols
+# like the ones real .env/YAML files contain — is treated as a literal.
+# Merely *containing* a special character never makes a value pass.
+#
+# Pure-word values are context-dependent: in a config context (source is
+# a .env/.yaml/.yml/.ini/.toml/.properties/.cfg/.conf file, the YAML
+# colon form, an env-style `PASSWORD=<value>` line, or a diff hunk whose
+# file is a config file) a bare word is a literal and blocks. In code
+# context a bare identifier after `=` is a variable reference and passes.
+# With no source at all (prompt/issue text) the code reading is the
+# default, because prompts mostly carry code; config snippets pasted
+# without a filename still block via the colon/env-style forms above,
+# and any value with digits or symbols blocks in every context.
 _PASSWORD_RE = re.compile(
     r"""(?ix)
-    \b(?:password|passwd|pwd)\b["']?
-    \s*(?:
+    (?P<key>\b(?:[a-z][\w-]*[_-])?(?:password|passwd|pwd))\b["']?
+    (?P<before>\s*)(?:
         :\s*[\w\[\], |.]*?=\s*          # annotation with default: password: str = …
-      | (?P<op>[:=])\s*                  # plain assignment / YAML / JSON
+      | (?P<op>[:=])(?P<after>\s*)      # plain assignment / YAML / JSON
     )
     (?P<value>"[^"]*"|'[^']*'|[^\s,;\)\]}]+)
     """)
@@ -72,33 +89,65 @@ _PASSWORD_NON_LITERALS = {
     "placeholder", "example", "your-password", "your_password",
     "…", "...",
 }
-_TYPE_NAME_RE = re.compile(r"^(?:[A-Z][\w.]*|[\w.]+\[.*\])$")
+# Explicit non-literal shapes. Anything unquoted that matches none of
+# these (and is not a known placeholder above) is a literal.
+_INTERPOLATION_RE = re.compile(
+    r"^(?:\$\{?[A-Za-z_][\w]*\}?|\{\{.*|\{%.*|<[^<>]*>?|%\([A-Za-z_][\w]*\)s)$")
+_CALL_OR_SUBSCRIPT_RE = re.compile(r"^[A-Za-z_][A-Za-z_.]*[\(\[]")
+_ATTRIBUTE_RE = re.compile(r"^[A-Za-z_][A-Za-z_]*(?:\.[A-Za-z_][A-Za-z_]*)+$")
+_IDENTIFIER_RE = re.compile(r"^[A-Za-z_][A-Za-z_]*$")
+# `password: str` / `password: Optional[str]` / `password: SecretStr` are
+# annotations. A capitalised word *with digits* after the colon is a YAML
+# literal, not a type name, so it stays blocked.
+_TYPE_NAME_RE = re.compile(r"^(?:[A-Z][A-Za-z]*|[A-Za-z_][\w.]*\[.*\]?)$")
+_QUOTED_RE = re.compile(r"""^(?P<prefix>[A-Za-z]{0,2})(?P<quote>["'])(?P<inner>.*)(?P=quote)$""")
+_CONFIG_SUFFIXES = (".env", ".yaml", ".yml", ".ini", ".toml",
+                    ".properties", ".cfg", ".conf")
 
 
-def _is_literal_password(op: str, value: str) -> bool:
+def _is_config_source(source: str) -> bool:
+    """True when a scan source names a config file (.env, YAML, …)."""
+    name = source.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    return name == ".env" or name.startswith(".env.") \
+        or name.endswith(_CONFIG_SUFFIXES)
+
+
+def _is_literal_password(op: str, value: str,
+                         config_context: bool = False) -> bool:
     """True when an assigned password value looks like a real literal."""
-    if len(value) >= 2 and value[0] in "\"'" and value[-1] == value[0]:
-        inner = value[1:-1].strip()
-        return bool(inner) and inner.lower() not in _PASSWORD_NON_LITERALS \
-            and not inner.startswith(("${", "{{", "<"))
     # Markdown prose wraps examples in backticks: `password = None`.
-    value = value.rstrip("`")
-    low = value.lower()
-    if low in _PASSWORD_NON_LITERALS:
+    stripped = value.rstrip("`.")
+    if stripped:
+        value = stripped
+    quoted = _QUOTED_RE.match(value)
+    if quoted and quoted.group("prefix").lower() in ("", "r", "b", "u",
+                                                      "rb", "br", "f",
+                                                      "fr", "rf"):
+        inner = quoted.group("inner").strip()
+        if "f" in quoted.group("prefix").lower() and "{" in inner:
+            return False  # f-string expression, not a literal
+        return bool(inner) and inner.lower() not in _PASSWORD_NON_LITERALS \
+            and not _INTERPOLATION_RE.match(inner)
+    if value.lower() in _PASSWORD_NON_LITERALS:
         return False
-    # References and expressions, not literals: form[...], os.environ…,
-    # get_password(), self.password, $VAR, ${VAR}, {{ var }}, <placeholder>.
-    if any(ch in value for ch in "([.$<{*"):
-        return False
+    if _INTERPOLATION_RE.match(value):
+        return False  # $VAR, ${VAR}, {{ var }}, <placeholder>, %(var)s
+    if config_context:
+        # In config files there are no variable references: a bare word,
+        # a dotted word or a call-shaped value is the literal password.
+        return True
+    if _CALL_OR_SUBSCRIPT_RE.match(value):
+        return False  # get_password(), form["password"], os.environ["PW"]
+    if _ATTRIBUTE_RE.match(value):
+        return False  # self.password, config.password
     if op == ":":
-        # `password: str` / `password: Optional[str]` are annotations;
-        # a non-type value after the colon is a YAML literal.
+        # Annotation (`password: str`) passes; any other colon value is
+        # the YAML form and blocks, bare words included.
         return not _TYPE_NAME_RE.match(value)
-    # `password = user_password` is a variable reference (pure identifier);
-    # an unquoted value containing digits is a literal. Pure-alpha values
-    # after `=` are
-    # treated as references — quote real passwords to have them caught.
-    return not re.fullmatch(r"[A-Za-z_][A-Za-z_]*", value)
+    # Code context: a pure identifier after `=` is a variable reference
+    # (`password = user_password`). Identifiers containing digits and
+    # every value mixing in symbols are literals.
+    return not _IDENTIFIER_RE.match(value)
 
 
 def _password_hits(line: str, lineno: int, source: str,
@@ -106,7 +155,13 @@ def _password_hits(line: str, lineno: int, source: str,
     hits = []
     for match in _PASSWORD_RE.finditer(line):
         op = match.group("op") or "="
-        if not _is_literal_password(op, match.group("value")):
+        # Env-style `PASSWORD=<value>` (upper-case key, no spaces) is a
+        # config line even when no filename is known.
+        env_style = op == "=" and not match.group("before") \
+            and not match.group("after") and match.group("key").isupper()
+        config_context = env_style or _is_config_source(source)
+        if not _is_literal_password(op, match.group("value"),
+                                    config_context=config_context):
             continue
         start, end = match.span()
         if any(start < s_end and s_start < end for s_start, s_end in spans):
@@ -163,9 +218,22 @@ def scan_secrets(text: str, source: str = "", entropy: bool = False,
     same span are reported once, under the first matching pattern. With
     ``entropy=True``, long high-entropy strings are also reported as
     ``high_entropy_string`` (opt-in: more coverage, more false positives).
+
+    When ``source`` is empty but the text is a diff, the file named by
+    each ``diff --git`` / ``+++`` header becomes the source for the lines
+    that follow, so a hunk touching a config file gets config-context
+    password rules (and hits name the real file) even via stdin/prompts.
     """
     hits: list[SecretHit] = []
+    current_source = source
     for lineno, line in enumerate(text.splitlines(), start=1):
+        if not source:
+            if line.startswith("diff --git "):
+                current_source = _diff_git_path(line)
+            elif line.startswith("+++ "):
+                header = _header_path(line)
+                if header and header != "/dev/null":
+                    current_source = header
         if _ALLOW_RE.search(line):
             continue
         spans: list[tuple[int, int]] = []
@@ -177,11 +245,11 @@ def scan_secrets(text: str, source: str = "", entropy: bool = False,
                 spans.append((start, end))
                 hits.append(SecretHit(kind=kind, line=lineno,
                                       excerpt=_redact(match.group(0)),
-                                      source=source,
+                                      source=current_source,
                                       fingerprint=_fingerprint(kind, match.group(0))))
         # After the specific patterns, so a known token inside a password
         # assignment is reported under its own kind, not the generic one.
-        hits.extend(_password_hits(line, lineno, source, spans))
+        hits.extend(_password_hits(line, lineno, current_source, spans))
         if entropy:
             for match in _ENTROPY_CANDIDATE.finditer(line):
                 start, end = match.span()
@@ -192,7 +260,7 @@ def scan_secrets(text: str, source: str = "", entropy: bool = False,
                     spans.append((start, end))
                     hits.append(SecretHit(
                         kind="high_entropy_string", line=lineno,
-                        excerpt=_redact(token), source=source,
+                        excerpt=_redact(token), source=current_source,
                         fingerprint=_fingerprint("high_entropy_string", token)))
     return hits
 
