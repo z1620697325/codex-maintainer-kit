@@ -220,13 +220,245 @@ class DescribeAndSchemaTests(unittest.TestCase):
 
     def test_triage_schema_embedded(self):
         import json as _json
-        from codex_maintainer_kit.core import TRIAGE_SCHEMA
+        from codex_maintainer_kit.core import TRIAGE_JSON_SCHEMA
         prompt = issue_triage_prompt("crash on startup")
         self.assertIn("single JSON object", prompt)
         self.assertIn('"needs_info"', prompt)
         self.assertIn('"priority"', prompt)
-        # schema itself is JSON-serialisable and complete
-        self.assertEqual(set(_json.loads(_json.dumps(TRIAGE_SCHEMA))),
-                         {"type", "priority", "component", "severity",
-                          "missing_info", "needs_info", "duplicate_of",
-                          "suggested_labels", "first_reply_draft", "confidence"})
+        # A real JSON Schema: draft marker, required == properties, enums.
+        schema = _json.loads(_json.dumps(TRIAGE_JSON_SCHEMA))
+        self.assertIn("json-schema.org", schema["$schema"])
+        self.assertEqual(schema["type"], "object")
+        self.assertFalse(schema["additionalProperties"])
+        self.assertEqual(set(schema["required"]), set(schema["properties"]))
+        self.assertEqual(schema["properties"]["priority"]["enum"],
+                         ["P0", "P1", "P2", "P3"])
+
+
+class PasswordAssignmentV081Tests(unittest.TestCase):
+    def kinds(self, text):
+        return [h.kind for h in scan_secrets(text)]
+
+    def test_non_literals_not_flagged(self):
+        clean = [
+            "password = None",
+            'password = ""',
+            "password = ''",
+            'password = form["password"]',
+            'password = os.environ["DB_PASSWORD"]',
+            "password = get_password()",
+            "password = user_password",
+            "password = self.password",
+            "def login(password: str) -> None:",
+            "def login(password: Optional[str] = None):",
+            "password: str",
+            "password = $DB_PASSWORD",
+            "password = ${DB_PASSWORD}",
+            "password: null",
+        ]
+        for line in clean:
+            with self.subTest(line=line):
+                self.assertEqual(self.kinds(line), [])
+
+    def test_literals_still_flagged(self):
+        dirty = [
+            "password = hunter2",
+            'password = "hunter2"',
+            "password='hunter2'",
+            "password: hunter2",
+            '"password": "hunter2"',
+            'password: str = "hunter2"',
+            "PASSWORD=hunter2",
+            "passwd = correcthorsebatterystaple1",
+        ]
+        for line in dirty:
+            with self.subTest(line=line):
+                self.assertEqual(self.kinds(line), ["password_assignment"])
+
+    def test_review_prompt_with_password_annotation(self):
+        diff = ("diff --git a/auth.py b/auth.py\n"
+                "+def login(password: str) -> None:\n"
+                "+    password = form[\"password\"]\n")
+        self.assertIn("Review this pull request", pr_review_prompt(diff))
+
+
+class AllowMarkerV081Tests(unittest.TestCase):
+    def test_comment_forms_skip(self):
+        for marker in ["# cmk:allow", "// cmk:allow", "-- cmk:allow",
+                       "/* cmk:allow */", "<!-- cmk:allow -->"]:
+            with self.subTest(marker=marker):
+                text = "ghp_" + "A" * 36 + " " + marker
+                self.assertEqual(scan_secrets(text), [])
+
+    def test_bare_marker_does_not_skip(self):
+        for text in ["the cmk:allow marker ghp_" + "A" * 36,
+                     'note = "cmk:allow"  # ghp_' + "A" * 36,
+                     "`cmk:allow` ghp_" + "A" * 36]:
+            with self.subTest(text=text[:30]):
+                self.assertEqual([h.kind for h in scan_secrets(text)],
+                                 ["github_token"])
+
+
+class BaselineAndInputScanV081Tests(unittest.TestCase):
+    def baseline_for(self, text, source=""):
+        from codex_maintainer_kit.core import baseline_document
+        return baseline_document(scan_secrets(text, source=source))
+
+    def test_assert_clean_baseline_ignores_source(self):
+        from codex_maintainer_kit.core import assert_clean
+        secret = "ghp_" + "A" * 36
+        baseline = self.baseline_for(secret, source="some/diff.patch")
+        assert_clean(secret, baseline)  # stdin source "" still suppressed
+        with self.assertRaises(SecretFoundError):
+            assert_clean("ghp_" + "B" * 36, baseline)
+
+    def test_prompt_builders_accept_baseline(self):
+        from codex_maintainer_kit.core import pr_describe_prompt
+        secret = "ghp_" + "A" * 36
+        baseline = self.baseline_for(secret)
+        diff = "diff --git a/a.py b/a.py\n+key = '" + secret + "'\n"
+        self.assertIn("Review this", pr_review_prompt(diff, baseline=baseline))
+        self.assertIn("pull request description",
+                      pr_describe_prompt(diff, baseline=baseline))
+        self.assertIn("Triage", issue_triage_prompt(
+            "leaked " + secret, baseline=baseline))
+        self.assertIn("release notes", release_notes_prompt(
+            "abc1234 feat: x " + secret + "\n", baseline=baseline))
+
+    def test_title_and_version_scanned(self):
+        from codex_maintainer_kit.core import pr_describe_prompt
+        secret = "ghp_" + "A" * 36
+        with self.assertRaises(SecretFoundError):
+            pr_review_prompt(DIFF, title="fix " + secret)
+        with self.assertRaises(SecretFoundError):
+            pr_describe_prompt(DIFF, title=secret)
+        with self.assertRaises(SecretFoundError):
+            release_notes_prompt("abc1234 feat: x\n", version=secret)
+        with self.assertRaises(SecretFoundError):
+            release_notes_prompt("abc1234 feat: x\n", current_version=secret)
+
+
+class DiffParsingV082Tests(unittest.TestCase):
+    def test_path_containing_b_slash_and_spaces(self):
+        from codex_maintainer_kit.core import split_diff
+        diff = ("diff --git a/x b/y.py b/x b/y.py\n"
+                "--- a/x b/y.py\n+++ b/x b/y.py\n@@ -1 +1 @@\n-old\n+new\n"
+                "diff --git a/my file.py b/my file.py\n"
+                "--- a/my file.py\n+++ b/my file.py\n@@ -1 +1 @@\n-a\n+b\n")
+        self.assertEqual([p for p, _ in split_diff(diff)],
+                         ["x b/y.py", "my file.py"])
+        summary = summarise_diff(diff)
+        self.assertEqual([f.path for f in summary.files],
+                         ["x b/y.py", "my file.py"])
+        self.assertEqual((summary.total_additions, summary.total_deletions), (2, 2))
+
+    def test_rename_and_delete_paths(self):
+        from codex_maintainer_kit.core import split_diff
+        diff = ("diff --git a/old name.py b/new name.py\n"
+                "similarity index 90%\nrename from old name.py\n"
+                "rename to new name.py\n--- a/old name.py\n+++ b/new name.py\n"
+                "@@ -1 +1 @@\n-a\n+b\n"
+                "diff --git a/gone.py b/gone.py\ndeleted file mode 100644\n"
+                "--- a/gone.py\n+++ /dev/null\n@@ -1 +0,0 @@\n-bye\n")
+        self.assertEqual([p for p, _ in split_diff(diff)],
+                         ["new name.py", "gone.py"])
+
+    def test_plain_unified_diff(self):
+        from codex_maintainer_kit.core import split_diff
+        diff = ("--- a/one.py\t2026-12-24\n+++ b/one.py\t2026-12-24\n"
+                "@@ -1 +1 @@\n-old\n+new\n"
+                "--- a/two.py\n+++ b/two.py\n@@ -1,2 +1 @@\n-x\n-y\n+z\n")
+        self.assertEqual([p for p, _ in split_diff(diff)], ["one.py", "two.py"])
+        summary = summarise_diff(diff)
+        self.assertEqual([(f.path, f.additions, f.deletions)
+                          for f in summary.files],
+                         [("one.py", 1, 1), ("two.py", 1, 2)])
+
+    def test_non_diff_text_no_chunks(self):
+        from codex_maintainer_kit.core import split_diff
+        self.assertEqual(split_diff("just some prose\n+not a diff\n"), [])
+        self.assertEqual(summarise_diff("prose").files, [])
+
+    def test_parse_log_hex_only(self):
+        self.assertEqual(
+            parse_log("security: rotate tokens\nabc1234 feat: x\n"
+                      "deadbeefcafe fix: y\nshort fix: z\n"),
+            ["security: rotate tokens", "feat: x", "fix: y", "short fix: z"])
+        prompt = release_notes_prompt("security: rotate tokens\n")
+        self.assertIn("- security: rotate tokens", prompt)
+        self.assertIn("### Security (1)", prompt)
+
+
+class SemverAndDescribeV082Tests(unittest.TestCase):
+    def test_version_is_target_not_current(self):
+        prompt = release_notes_prompt("abc1234 feat: x\n", version="v0.8.0")
+        self.assertIn("Draft release notes for v0.8.0.", prompt)
+        self.assertIn("Suggested bump: minor", prompt)
+        self.assertNotIn("Suggested next version", prompt)
+        self.assertNotIn("0.9.0", prompt)
+        both = release_notes_prompt("abc1234 feat: x\n", version="v0.8.0",
+                                    current_version="v0.7.0")
+        self.assertIn("Suggested next version: 0.8.0 (minor bump from v0.7.0)",
+                      both)
+
+    def test_describe_budget_warning(self):
+        from codex_maintainer_kit.core import pr_describe_prompt
+        big = BudgetTests.big_diff(self)
+        prompt = pr_describe_prompt(big, max_chars=1500)
+        self.assertIn("Budget: diff fitted to 1500 chars", prompt)
+        self.assertIn("omitted and listed", prompt)
+        self.assertNotIn("Budget:", pr_describe_prompt(DIFF))
+
+    def test_conventions_cap(self):
+        from codex_maintainer_kit.core import conventions_section
+        text = "\n".join(f"rule {i}: do the thing" for i in range(100))
+        section = conventions_section(text, max_chars=200)
+        self.assertIn("conventions truncated:", section)
+        self.assertIn("rule 0:", section)
+        self.assertNotIn("rule 99:", section)
+        self.assertLess(len(section), 600)
+        # 0 disables the cap; short text is untouched.
+        self.assertIn("rule 99:", conventions_section(text, max_chars=0))
+        self.assertNotIn("truncated", conventions_section("short rules"))
+        # A secret beyond the cap still blocks (scan runs before truncation).
+        with self.assertRaises(SecretFoundError):
+            conventions_section(text + "\nghp_" + "A" * 36, max_chars=50)
+
+
+class TriageValidatorV090Tests(unittest.TestCase):
+    VALID = {
+        "type": "bug", "priority": "P1", "component": "cli",
+        "severity": "all users crash", "missing_info": ["version"],
+        "needs_info": True, "duplicate_of": None,
+        "suggested_labels": ["bug"], "first_reply_draft": "Thanks!",
+        "confidence": "high",
+    }
+
+    def test_valid_output(self):
+        from codex_maintainer_kit.core import validate_triage_output
+        self.assertEqual(validate_triage_output(dict(self.VALID)), [])
+        dup = dict(self.VALID, duplicate_of="#42")
+        self.assertEqual(validate_triage_output(dup), [])
+
+    def test_invalid_outputs(self):
+        from codex_maintainer_kit.core import validate_triage_output
+        cases = [
+            ("not a dict", "nope"),
+            ("missing", {k: v for k, v in self.VALID.items() if k != "type"}),
+            ("extra", dict(self.VALID, surprise=1)),
+            ("bad enum", dict(self.VALID, priority="P9")),
+            ("bad type", dict(self.VALID, needs_info="yes")),
+            ("bad array item", dict(self.VALID, suggested_labels=[1])),
+            ("bad null", dict(self.VALID, duplicate_of=42)),
+        ]
+        for name, data in cases:
+            with self.subTest(name=name):
+                self.assertTrue(validate_triage_output(data))
+
+
+class PasswordMarkdownV090Tests(unittest.TestCase):
+    def test_markdown_examples_not_flagged(self):
+        for line in ["`password = None`, `password: str` annotations",
+                     '`password = "…"` blocks, `password = "..."` too']:
+            with self.subTest(line=line):
+                self.assertEqual(scan_secrets(line), [])

@@ -80,7 +80,7 @@ class DescribeSchemaCliTests(unittest.TestCase):
         self.assertIn("pull request description", out)
         code, out, _ = self.run_cli(["triage", "--schema"], "")
         self.assertEqual(code, 0)
-        self.assertIn("priority", _json.loads(out))
+        self.assertIn("priority", _json.loads(out)["properties"])
 
 
 class ConventionsCliTests(unittest.TestCase):
@@ -197,3 +197,152 @@ class NotesV08CliTests(unittest.TestCase):
         code, out, _ = self.run_cli(["review"], big)
         self.assertIn("Review effort: 5/5", out)
         self.assertIn("security-sensitive", out)
+
+
+class BaselineCliV081Tests(unittest.TestCase):
+    def run_cli(self, argv, stdin_text):
+        return CliTests.run_cli(self, argv, stdin_text)
+
+    def test_review_baseline_via_stdin_and_title_scan(self):
+        import tempfile, os
+        secret = "ghp_" + "A" * 36
+        diff = "diff --git a/a.py b/a.py\n+key = '" + secret + "'\n"
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "change.patch")
+            base = os.path.join(tmp, "baseline.json")
+            Path(src).write_text(diff)
+            code, _, _ = self.run_cli(["scan", "--write-baseline", base, src], "")
+            self.assertEqual(code, 0)
+            # Same diff via stdin (source differs) is suppressed by baseline.
+            code, out, _ = self.run_cli(["review", "--baseline", base], diff)
+            self.assertEqual(code, 0)
+            self.assertIn("Review this", out)
+            for cmd in (["describe", "--baseline", base],
+                        ["triage", "--baseline", base],
+                        ["notes", "--baseline", base]):
+                code, _, _ = self.run_cli(cmd, diff)
+                self.assertEqual(code, 0, cmd)
+            # A different secret is not suppressed.
+            code, _, _ = self.run_cli(
+                ["review", "--baseline", base],
+                diff.replace(secret, "ghp_" + "B" * 36))
+            self.assertEqual(code, 2)
+        # Title is scanned too.
+        code, _, err = self.run_cli(
+            ["review", "--title", "fix " + secret],
+            "diff --git a/a.py b/a.py\n+x = 1\n")
+        self.assertEqual(code, 2)
+        self.assertIn("github_token", err)
+        code, _, _ = self.run_cli(
+            ["notes", "--version", secret], "abc1234 feat: x\n")
+        self.assertEqual(code, 2)
+
+    def test_action_example_no_shell_injection(self):
+        text = (Path(__file__).resolve().parents[1]
+                / "examples" / "github-action.yml").read_text()
+        run_lines = [ln for ln in text.splitlines()
+                     if ln.strip().startswith(("run:", "|")) or "cmk review" in ln
+                     or "git diff" in ln]
+        for line in run_lines:
+            self.assertNotIn("${{", line)
+        self.assertIn("PR_TITLE: ${{ github.event.pull_request.title }}", text)
+        self.assertIn('--title "$PR_TITLE"', text)
+        self.assertIn("codex-maintainer-kit.git@<full-commit-sha>", text)
+
+
+class DescribeAndDocsV082Tests(unittest.TestCase):
+    def run_cli(self, argv, stdin_text):
+        return CliTests.run_cli(self, argv, stdin_text)
+
+    def test_describe_max_tokens(self):
+        diff = "diff --git a/a.py b/a.py\n" + "\n".join("+y" * 30 for _ in range(100))
+        code, out, _ = self.run_cli(["describe", "--max-tokens", "250"], diff)
+        self.assertEqual(code, 0)
+        self.assertIn("fitted to 1000 chars", out)
+
+    def test_conventions_max_chars_flag(self):
+        import tempfile, os
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "AGENTS.md")
+            Path(path).write_text("\n".join(f"rule {i}" for i in range(200)))
+            diff = "diff --git a/a.py b/a.py\n+x = 1\n"
+            code, out, _ = self.run_cli(
+                ["review", "--conventions", path,
+                 "--conventions-max-chars", "100"], diff)
+            self.assertEqual(code, 0)
+            self.assertIn("conventions truncated:", out)
+
+    def test_docs_consistent(self):
+        root = Path(__file__).resolve().parents[1]
+        readme = (root / "README.md").read_text()
+        self.assertIn("python-3.10%2B", readme)
+        self.assertNotIn("3.9", readme)
+        self.assertNotIn("3.9", (root / "CONTRIBUTING.md").read_text())
+        hooks = (root / ".pre-commit-hooks.yaml").read_text()
+        self.assertIn("rev: main", hooks)
+        self.assertNotIn("rev: v", hooks)
+
+
+class ScanDirAndValidateV090Tests(unittest.TestCase):
+    def run_cli(self, argv, stdin_text):
+        return CliTests.run_cli(self, argv, stdin_text)
+
+    def test_scan_directory_recursive(self):
+        import tempfile, os, json as _json
+        with tempfile.TemporaryDirectory() as tmp:
+            sub = os.path.join(tmp, "pkg", "sub")
+            os.makedirs(sub)
+            Path(os.path.join(tmp, "pkg", "clean.py")).write_text("x = 1\n")
+            Path(os.path.join(sub, "dirty.py")).write_text(
+                "ghp_" + "A" * 36 + "\n")
+            # Binary and .git contents are skipped.
+            Path(os.path.join(tmp, "pkg", "img.png")).write_bytes(
+                b"\x89PNG" + ("ghp_" + "B" * 36).encode())
+            git = os.path.join(tmp, ".git")
+            os.makedirs(git)
+            Path(os.path.join(git, "config")).write_text("ghp_" + "C" * 36)
+            code, out, _ = self.run_cli(
+                ["scan", "--json", os.path.join(tmp, "pkg")], "")
+            self.assertEqual(code, 2)
+            report = _json.loads(out)
+            self.assertEqual(report["hit_count"], 1)
+            self.assertTrue(report["hits"][0]["source"].endswith("dirty.py"))
+            # Clean directory and --sarif on a directory both work.
+            clean_dir = os.path.join(tmp, "clean")
+            os.makedirs(clean_dir)
+            Path(os.path.join(clean_dir, "a.txt")).write_text("hello\n")
+            code, out, _ = self.run_cli(["scan", clean_dir], "")
+            self.assertEqual(code, 0)
+            code, out, _ = self.run_cli(["scan", "--sarif", tmp], "")
+            self.assertEqual(code, 2)
+            self.assertEqual(_json.loads(out)["version"], "2.1.0")
+
+    def test_triage_schema_and_validate_output(self):
+        import json as _json, tempfile, os
+        code, out, _ = self.run_cli(["triage", "--schema"], "")
+        self.assertEqual(code, 0)
+        schema = _json.loads(out)
+        self.assertIn("$schema", schema)
+        self.assertEqual(schema["properties"]["type"]["enum"][0], "bug")
+        valid = {
+            "type": "bug", "priority": "P2", "component": "cli",
+            "severity": "minor", "missing_info": [], "needs_info": False,
+            "duplicate_of": None, "suggested_labels": [],
+            "first_reply_draft": "Hi", "confidence": "low",
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "reply.json")
+            Path(path).write_text(_json.dumps(valid))
+            code, out, _ = self.run_cli(["triage", "--validate-output", path], "")
+            self.assertEqual(code, 0)
+            self.assertIn("valid", out)
+            Path(path).write_text(_json.dumps(dict(valid, priority="urgent")))
+            code, _, err = self.run_cli(["triage", "--validate-output", path], "")
+            self.assertEqual(code, 2)
+            self.assertIn("priority", err)
+            Path(path).write_text("not json")
+            code, _, _ = self.run_cli(["triage", "--validate-output", path], "")
+            self.assertEqual(code, 2)
+        code, out, _ = self.run_cli(
+            ["triage", "--validate-output", "-"], _json.dumps(valid))
+        self.assertEqual(code, 0)
