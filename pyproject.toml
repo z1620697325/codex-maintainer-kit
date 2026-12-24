@@ -1,0 +1,18 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "codex-maintainer-kit"
+version = "0.1.0"
+description = "Zero-dependency CLI that turns git diffs, issues and commit logs into Codex-ready maintainer prompts, with fail-closed secret scanning."
+readme = "README.md"
+requires-python = ">=3.9"
+license = { text = "MIT" }
+keywords = ["codex", "maintainer", "code-review", "github", "prompt"]
+
+[project.scripts]
+cmk = "codex_maintainer_kit.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
