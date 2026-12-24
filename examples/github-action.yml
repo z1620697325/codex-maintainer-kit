@@ -8,9 +8,8 @@
 # - PR title / base ref are passed via env:, never interpolated into run:
 #   shell commands. A crafted PR title must not become shell code.
 # - The pip install is pinned to a full commit SHA (supply-chain hygiene).
-#   Replace <full-commit-sha> with the commit you reviewed; once release
-#   tags exist, pin to a tag (e.g. @v0.9.0) instead. Do not install from a
-#   floating branch.
+#   Replace <full-commit-sha> with the commit you reviewed, or pin a
+#   release tag (e.g. @v0.9.1). Do not install from a floating branch.
 name: cmk
 on:
   pull_request:
