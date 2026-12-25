@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import subprocess
 import sys
 from pathlib import Path
 
@@ -100,6 +101,30 @@ def _baseline(path: str) -> dict | None:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
+def _staged_diff() -> str:
+    """Return `git diff --cached` output for `cmk scan --staged`.
+
+    Fail-closed: a missing git binary or a non-zero git exit (not a
+    repository, corrupt index, …) raises OSError so the caller exits 2
+    instead of reporting a clean scan that never ran. External diff
+    drivers and textconv filters are disabled so repo config cannot
+    rewrite (or execute code over) what gets scanned.
+    """
+    try:
+        proc = subprocess.run(
+            ["git", "diff", "--cached", "--no-color", "--no-ext-diff",
+             "--no-textconv", "--unified=0"],
+            capture_output=True, text=True, encoding="utf-8",
+            errors="replace", timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise OSError(f"cannot run git for --staged scan: {exc}") from exc
+    if proc.returncode != 0:
+        detail = proc.stderr.strip().splitlines()
+        raise OSError("git diff --cached failed"
+                      + (f": {detail[0]}" if detail else ""))
+    return proc.stdout
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="cmk",
@@ -165,6 +190,15 @@ def main(argv: list[str] | None = None) -> int:
                         help="Baseline JSON of known false positives to suppress")
     p_scan.add_argument("--write-baseline", default="", metavar="PATH",
                         help="Write current hits as a baseline JSON and exit 0")
+    p_scan.add_argument("--added-only", action="store_true",
+                        help="Treat input as a unified diff and scan only "
+                             "added (+) lines (for CI PR-diff scans); "
+                             "removed/context lines are ignored")
+    p_scan.add_argument("--staged", action="store_true",
+                        help="Scan only lines added in the git index "
+                             "(git diff --cached); removed/context lines "
+                             "are ignored, so deleting a leaked secret "
+                             "is not blocked. Cannot combine with files")
 
     args = parser.parse_args(argv)
     if args.command == "triage" and args.schema:
@@ -188,8 +222,15 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "scan":
             hits = []
             scan_kw = {"entropy": args.entropy,
-                       "entropy_threshold": args.entropy_threshold}
-            if args.file:
+                       "entropy_threshold": args.entropy_threshold,
+                       "added_only": args.added_only or args.staged}
+            if args.staged and args.file:
+                print("error: --staged cannot be combined with file "
+                      "arguments", file=sys.stderr)
+                return 2
+            if args.staged:
+                hits = scan_secrets(_staged_diff(), **scan_kw)
+            elif args.file:
                 for path in _expand_scan_paths(args.file):
                     hits += scan_secrets(_read(path), source=path, **scan_kw)
             else:

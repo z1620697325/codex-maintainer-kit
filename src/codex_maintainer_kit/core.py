@@ -208,8 +208,13 @@ _ENTROPY_CANDIDATE = re.compile(r"[A-Za-z0-9+/=_-]{20,}")
 DEFAULT_ENTROPY_THRESHOLD = 4.5
 
 
+_HUNK_HEADER_RE = re.compile(
+    r"^@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
 def scan_secrets(text: str, source: str = "", entropy: bool = False,
-                 entropy_threshold: float = DEFAULT_ENTROPY_THRESHOLD) -> list[SecretHit]:
+                 entropy_threshold: float = DEFAULT_ENTROPY_THRESHOLD,
+                 added_only: bool = False) -> list[SecretHit]:
     """Return every likely-secret hit. Empty list means clean.
 
     Lines carrying an inline allowlist comment (``# cmk:allow``,
@@ -223,17 +228,66 @@ def scan_secrets(text: str, source: str = "", entropy: bool = False,
     each ``diff --git`` / ``+++`` header becomes the source for the lines
     that follow, so a hunk touching a config file gets config-context
     password rules (and hits name the real file) even via stdin/prompts.
+
+    With ``added_only=True`` the text is treated as a unified diff and
+    only added (``+``) lines are scanned, reported at their line number
+    in the new file. Removed and context lines are ignored, so a commit
+    that *deletes* a leaked secret is not blocked by the very line it
+    removes — the mode ``cmk scan --staged`` (pre-commit) uses. Prompt
+    building keeps the default whole-text scan: a secret anywhere in a
+    pasted diff would still leak into the prompt.
     """
     hits: list[SecretHit] = []
     current_source = source
+    in_hunk = False
+    new_lineno = 0
+    old_remaining = new_remaining = 0
     for lineno, line in enumerate(text.splitlines(), start=1):
-        if not source:
-            if line.startswith("diff --git "):
+        if line.startswith("diff --git "):
+            in_hunk = False
+            if not source:
                 current_source = _diff_git_path(line)
-            elif line.startswith("+++ "):
+        elif not in_hunk and line.startswith("+++ "):
+            if not source:
                 header = _header_path(line)
                 if header and header != "/dev/null":
                     current_source = header
+        if added_only:
+            hunk = _HUNK_HEADER_RE.match(line)
+            if hunk:
+                in_hunk = True
+                # Counts default to 1 when omitted; tracking them is
+                # what tells a following file's ---/+++ headers apart
+                # from hunk content in plain `diff -u` output.
+                old_remaining = int(hunk.group(1) or 1)
+                new_lineno = int(hunk.group(2))
+                new_remaining = int(hunk.group(3) or 1)
+                continue
+            if not in_hunk:
+                continue  # headers/metadata carry no added content
+            if line.startswith("+"):
+                # Inside a hunk every '+' line is content, even one
+                # whose text itself starts with '++'.
+                line = line[1:]
+                lineno = new_lineno
+                new_lineno += 1
+                new_remaining -= 1
+            elif line.startswith("-"):
+                old_remaining -= 1
+                if old_remaining <= 0 and new_remaining <= 0:
+                    in_hunk = False
+                continue  # removed line: deleting a secret must pass
+            elif line.startswith("\\"):
+                continue  # "\ No newline at end of file"
+            else:
+                new_lineno += 1  # context line (or blank context)
+                old_remaining -= 1
+                new_remaining -= 1
+                if old_remaining <= 0 and new_remaining <= 0:
+                    in_hunk = False
+                continue
+            if old_remaining <= 0 and new_remaining <= 0:
+                in_hunk = False
         if _ALLOW_RE.search(line):
             continue
         spans: list[tuple[int, int]] = []
