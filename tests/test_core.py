@@ -539,3 +539,75 @@ class PasswordLiteralV091Tests(unittest.TestCase):
         # Code-context bare identifier remains a variable reference.
         self.assertEqual(self.kinds("password = mysecret", source="app.py"),
                          [])
+
+
+class ScanAddedOnlyV010Tests(unittest.TestCase):
+    SECRET = "ghp_" + "A" * 36
+
+    def test_removed_and_context_secrets_do_not_block(self):
+        diff = (
+            "diff --git a/app.py b/app.py\n"
+            "--- a/app.py\n"
+            "+++ b/app.py\n"
+            "@@ -1,3 +1,2 @@\n"
+            " keep = 1  # " + self.SECRET + "\n"
+            "-key = '" + self.SECRET + "'\n"
+            "+key = load_key()\n"
+        )
+        # Deleting a leaked secret (and untouched context) must pass
+        # the staged scan, while the whole-text prompt scan still
+        # blocks because the secret would be pasted into the prompt.
+        self.assertEqual(scan_secrets(diff, added_only=True), [])
+        self.assertTrue(scan_secrets(diff))
+
+    def test_added_secret_reports_new_file_line_and_source(self):
+        diff = (
+            "diff --git a/app.py b/app.py\n"
+            "--- a/app.py\n"
+            "+++ b/app.py\n"
+            "@@ -10,2 +10,3 @@\n"
+            " a = 1\n"
+            " b = 2\n"
+            "+key = '" + self.SECRET + "'\n"
+        )
+        hits = scan_secrets(diff, added_only=True)
+        self.assertEqual([h.kind for h in hits], ["github_token"])
+        self.assertEqual(hits[0].source, "app.py")
+        self.assertEqual(hits[0].line, 12)
+
+    def test_added_config_password_and_allow_marker(self):
+        diff = (
+            "diff --git a/.env b/.env\n"
+            "--- a/.env\n"
+            "+++ b/.env\n"
+            "@@ -1 +1,2 @@\n"
+            " DEBUG=1\n"
+            "+password = mysecret\n"  # cmk:allow
+        )
+        hits = scan_secrets(diff, added_only=True)
+        self.assertEqual([h.kind for h in hits], ["password_assignment"])
+        self.assertEqual(hits[0].source, ".env")
+        allowed = diff.replace("+password = mysecret",  # cmk:allow
+                               "+password = mysecret  # cmk:allow")
+        self.assertEqual(scan_secrets(allowed, added_only=True), [])
+
+    def test_plain_diff_headers_are_not_added_content(self):
+        # Second file's +++ header follows the first hunk with no
+        # `diff --git` line; hunk counts must keep it out of the scan.
+        diff = (
+            "--- a/one.py\n"
+            "+++ b/one.py\n"
+            "@@ -1 +1 @@\n"
+            "-x = 1\n"
+            "+x = 2\n"
+            "--- a/" + self.SECRET + ".py\n"
+            "+++ b/" + self.SECRET + ".py\n"
+            "@@ -1 +1 @@\n"
+            "-y = 1\n"
+            "+y = 2\n"
+        )
+        self.assertEqual(scan_secrets(diff, added_only=True), [])
+        # But an added content line starting with '++' is still scanned.
+        diff2 = diff.replace("+y = 2", "++" + self.SECRET)
+        hits = scan_secrets(diff2, added_only=True)
+        self.assertEqual([h.kind for h in hits], ["github_token"])

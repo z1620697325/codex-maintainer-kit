@@ -349,3 +349,78 @@ class ScanDirAndValidateV090Tests(unittest.TestCase):
         code, out, _ = self.run_cli(
             ["triage", "--validate-output", "-"], _json.dumps(valid))
         self.assertEqual(code, 0)
+
+
+class ScanStagedV010Tests(unittest.TestCase):
+    run_cli = CliTests.run_cli
+
+    def _git(self, cwd, *args):
+        import subprocess
+        subprocess.run(["git", *args], cwd=cwd, check=True,
+                       capture_output=True, text=True)
+
+    def test_staged_scan_blocks_added_but_not_removed_secret(self):
+        import os, tempfile
+        secret = "ghp_" + "A" * 36
+        with tempfile.TemporaryDirectory() as tmp:
+            self._git(tmp, "init", "-q")
+            self._git(tmp, "config", "user.email", "t@example.com")
+            self._git(tmp, "config", "user.name", "t")
+            app = Path(tmp) / "app.py"
+            app.write_text("key = '" + secret + "'\n")
+            self._git(tmp, "add", "app.py")
+            old = os.getcwd()
+            os.chdir(tmp)
+            try:
+                code, _, err = self.run_cli(["scan", "--staged"], "")
+                self.assertEqual(code, 2)
+                self.assertIn("app.py:line 1", err)
+                # Commit it, then stage its removal: must pass.
+                self._git(tmp, "commit", "-qm", "init")
+                app.write_text("key = load_key()\n")
+                self._git(tmp, "add", "app.py")
+                code, out, _ = self.run_cli(["scan", "--staged"], "")
+                self.assertEqual(code, 0)
+                self.assertIn("clean", out)
+                # --json composes with --staged; files do not.
+                code, out, _ = self.run_cli(["scan", "--staged", "--json"], "")
+                self.assertEqual(code, 0)
+                code, _, err = self.run_cli(
+                    ["scan", "--staged", "app.py"], "")
+                self.assertEqual(code, 2)
+                self.assertIn("--staged cannot be combined", err)
+            finally:
+                os.chdir(old)
+
+    def test_staged_outside_repo_fails_closed(self):
+        import os, tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            old = os.getcwd()
+            os.chdir(tmp)
+            try:
+                code, out, err = self.run_cli(["scan", "--staged"], "")
+            finally:
+                os.chdir(old)
+            self.assertEqual(code, 2)
+            self.assertNotIn("clean", out)
+            self.assertIn("error:", err)
+
+    def test_precommit_hook_uses_staged(self):
+        hooks = (Path(__file__).resolve().parents[1]
+                 / ".pre-commit-hooks.yaml").read_text()
+        self.assertIn("entry: cmk scan --staged", hooks)
+        self.assertIn("pass_filenames: false", hooks)
+
+
+class ScanAddedOnlyCliV010Tests(unittest.TestCase):
+    run_cli = CliTests.run_cli
+
+    def test_added_only_flag_on_stdin_diff(self):
+        secret = "ghp_" + "B" * 36
+        diff = ("diff --git a/a.py b/a.py\n--- a/a.py\n+++ b/a.py\n"
+                "@@ -1 +1 @@\n-key = '" + secret + "'\n+key = load()\n")
+        code, _, _ = self.run_cli(["scan"], diff)
+        self.assertEqual(code, 2)  # whole-text scan still blocks
+        code, out, _ = self.run_cli(["scan", "--added-only"], diff)
+        self.assertEqual(code, 0)
+        self.assertIn("clean", out)
