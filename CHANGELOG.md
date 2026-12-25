@@ -1,5 +1,27 @@
 # Changelog
 
+## 0.10.0 — 2026-12-25
+
+Workflow integration (staged scanning, modelled on dedicated secret
+scanners such as gitleaks):
+
+- New `cmk scan --staged`: runs `git diff --cached` itself (external
+  diff drivers/textconv disabled) and scans only added lines,
+  reported at their line number in the new file. Removed/context
+  lines are ignored, so deleting a leaked secret no longer blocks
+  the commit that removes it, and pre-existing content does not
+  re-trigger the hook. Missing/failing git fails closed (exit 2),
+  never a false "clean". Composes with `--json`/`--sarif`/
+  `--baseline`/`--entropy`; cannot combine with file arguments.
+- New `cmk scan --added-only`: same added-lines rule for a diff on
+  stdin or in a file, for CI PR-diff scans. Prompt commands still
+  scan the whole input — a secret anywhere in a pasted diff would
+  leak into the prompt.
+- The pre-commit hook now runs `cmk scan --staged` with
+  `pass_filenames: false` (previously it scanned whole staged
+  files); example pin updated to `rev: v0.10.0`. The GitHub Action
+  example scans with `--added-only`.
+
 ## 0.9.1 — 2026-12-24
 
 Security fix (password false negatives):

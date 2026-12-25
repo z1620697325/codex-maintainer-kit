@@ -333,7 +333,9 @@ The commits below are pre-grouped by Conventional Commits type, breaking changes
 ### Secret scan (pre-commit / CI friendly)
 
 ```bash
-git diff --cached | cmk scan   # exit 0 = clean, exit 2 = likely secret found
+cmk scan --staged              # pre-commit mode: scan only lines added in the git index
+git diff origin/main...HEAD | cmk scan --added-only   # CI mode: added lines of a PR diff
+git diff --cached | cmk scan   # whole-text scan (also flags removed/context lines)
 cmk scan examples/sample.diff
 cmk scan --json examples/sample.diff   # {"clean": true, "hit_count": 0, "hits": []}
 cmk scan --entropy .env.example        # also flag high-entropy strings
@@ -344,6 +346,19 @@ cmk scan --baseline baseline.json tests/         # suppress only those
 
 Directories are scanned recursively (`.git`, caches, `node_modules` and
 binary files are skipped), so `cmk scan src/` works as shown.
+
+`--staged` runs `git diff --cached` itself (external diff drivers and
+textconv disabled) and scans **only added lines**, reported at their
+line number in the new file — the same staged-changes model as dedicated
+secret scanners. Removed and context lines are ignored, so a commit that
+*deletes* a leaked secret is not blocked by the line it removes, and
+pre-existing content does not re-trigger the hook. If git is missing or
+fails (not a repository, …) the scan fails closed with exit 2 instead of
+reporting clean. `--added-only` applies the same added-lines rule to a
+diff piped on stdin or read from a file, for CI. Prompt commands
+(`review` / `describe` / `triage` / `notes`) always scan the whole
+input: a secret anywhere in a pasted diff would still leak into the
+prompt.
 
 Detects AWS, GitHub (classic + fine-grained), GitLab, OpenAI, Anthropic,
 Google, Slack (tokens + webhooks), Stripe, npm, PyPI, Discord webhooks and
@@ -416,9 +431,11 @@ and pass `--baseline baseline.json` to `scan`, `review`, `describe`,
 **Can I use it in CI?**
 Yes — `cmk scan` exits `2` on a hit and `0` when clean. A ready-made
 workflow lives in [`examples/github-action.yml`](examples/github-action.yml)
-(scans the PR diff, uploads a review prompt as an artifact), and the repo
-ships [`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) so
-[pre-commit](https://pre-commit.com) users can add the `cmk-scan` hook.
+(scans the PR diff's added lines with `--added-only`, uploads a review
+prompt as an artifact), and the repo ships
+[`.pre-commit-hooks.yaml`](.pre-commit-hooks.yaml) so
+[pre-commit](https://pre-commit.com) users can add the `cmk-scan` hook,
+which runs `cmk scan --staged` over the git index.
 
 **How is this different from a PR-review bot?**
 Bots post comments and need repo access plus a model key. This kit never
